@@ -1,0 +1,26 @@
+Starting an isolated PostgreSQL instance for history tests
+go version go1.26.3 darwin/arm64
+PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1), fsync=on, synchronous_commit=on
+goos: darwin
+goarch: arm64
+pkg: execengine/internal/history
+cpu: Apple M5 Pro
+BenchmarkInsert/explicit-18   	    1000	    784520 ns/op
+BenchmarkInsert/explicit-18   	    1000	    765703 ns/op
+BenchmarkInsert/explicit-18   	    1000	    763633 ns/op
+BenchmarkInsert/explicit-18   	    1000	    771629 ns/op
+BenchmarkInsert/explicit-18   	    1000	    777772 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    295364 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    291833 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    299051 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    280918 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    300508 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2142098 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2118151 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2108235 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2100047 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2189486 ns/op
+PASS
+ok  	execengine/internal/history	17.575s
+Checking a waiting workflow across a PostgreSQL crash
+PASS: PostgreSQL recovered the same workflow history after SIGKILL
