@@ -1,6 +1,6 @@
-# Workflow history
+# Durable execution and replay
 
-## What survives a crash
+## Atomic history writes
 
 Consider a workflow waiting for a payment activity. Its first two records are durable. A worker wants to append the last two in one transaction.
 
@@ -50,11 +50,56 @@ The [Go state machine](internal/history/history.go) checks each append and valid
 
 Only one activity can be outstanding. Its schedule sequence identifies it even if the same activity runs twice. A late result for the earlier call cannot complete the later call. An activity failure returns control to workflow code so it can choose to retry, compensate or fail.
 
-## Replay contract
+## Deterministic replay
 
-The current store reconstructs status. The planned replay runtime will run the version recorded at start from the beginning, compare each requested activity with its recorded schedule and return stored outcomes. This keeps the history inspectable and avoids serializing a live Go stack. Workflow code must keep wall-clock reads, random choices, network calls and unordered map iteration out of its decisions unless their values or order are recorded.
+The [payment workflow](examples/replay/payment.go) keeps an authorization ID in a local variable. Saving that variable in a checkpoint would require choosing restart points, serializing enough state to reconstruct control flow and migrating that state when the function changes. Instead, StepRail records the inputs and outcomes that drove the function. A new process can reconstruct the local variable by running the same code from the beginning.
 
-An incompatible change needs a new version. Existing workflows will need their old implementation until they finish. Missing code or a different decision at the same position must stop replay. A version number alone cannot make changed code compatible.
+The tradeoff is replay cost. Each pass reads and validates the full history and reexecutes the workflow logic. For a sequential workflow with constant work per call, a pass over *n* events takes linear time and space. Replaying after every result makes the total work quadratic over a long execution. This implementation favors short workflows and keeps the original event history available for inspection.
+
+### From a recorded result to a new decision
+
+The [demo](examples/replay/main.go) uses two activities. The workflow requests them and the demo supplies their outcomes. Only the simulated authorization activity generates a random token.
+
+| Last durable event | What the next replay does |
+| --- | --- |
+| 1. Workflow starts with 2,500 cents | Proposes an `authorize` schedule for 2,500 cents |
+| 2. Authorization scheduled | Checks the request and waits for its outcome |
+| 3. Authorization succeeds with token A | Reconstructs the local variable A and proposes `capture(A)` |
+| 4. Capture scheduled | Checks both requests and waits |
+| 5. Capture succeeds with a receipt | Proposes workflow completion with that receipt |
+| 6. Workflow completes | Verifies both requests and the terminal result, then returns no work |
+
+The script kills the workflow process after event 3, checks the exit signal, then kills PostgreSQL and starts it on the same volume. A fresh process knows only the workflow ID, code and database address. It must propose capture with the recorded token. The same run tests an incompatible change from 2,500 to 2,501 cents against the finished history. Replay stops at the authorization request, before consuming its result.
+
+### One decision per pass
+
+[`Registry.Replay`](internal/workflow/replay.go) accepts a snapshot, validates its sequence and transitions, and looks up the exact name and version from the start event. It creates a fresh cursor after event 1. The workflow context holds no activity functions or database handles.
+
+- On an activity call, compare its name and serialized input with the next schedule. A matching outcome returns the recorded value or an `ActivityError` that workflow code can handle. Identical calls at different positions consume distinct outcomes.
+- At the end of the recorded prefix, a new call proposes one schedule. An existing schedule without an outcome suspends execution without proposing another event.
+- A workflow return proposes completion or failure. An existing terminal event must match the kind and payload. An early return, extra call, different argument or different final result produces `ErrNondeterminism` at the first conflicting sequence. Diagnostics omit payloads.
+
+[`Registry.Advance`](internal/workflow/advance.go) loads the snapshot, replays it and appends the proposal using the original last sequence. A competing writer can win between the read and the append. The loser gets `ErrConflict` and must reload before making another decision. The [race test](internal/workflow/integration_test.go) forces this interleaving for both scheduling and completing a workflow.
+
+### How an ordinary Go call suspends
+
+A pending call cannot return an ordinary error because the workflow might interpret it as a declined payment. A private panic unwinds the synchronous call stack to the replay boundary. The cursor retains the first suspension or replay error so an accidental recovery cannot convert it into completion. The next pass starts with a new stack. No goroutine stays parked between decisions.
+
+A returned workflow error becomes a `WorkflowFailed` event containing its message. A workflow panic, missing code or JSON conversion failure is an engine error. It produces no event, leaving the history available for a corrected deployment. Typed decoders reject unknown struct fields and top-level nulls for value types. Workflows must validate domain constraints such as required nested fields and positive amounts.
+
+### Determinism and deployments
+
+Workflow functions run as trusted Go code. Keep external effects, wall-clock reads, random draws and mutable process state in activities. Sort map keys before using iteration order to make decisions. Use the context synchronously. Avoid goroutines, blocking calls, `recover`, `runtime.Goexit` and activity calls in deferred functions. Defers run on every suspension and can mask a panic.
+
+Commands use exact JSON bytes from Go's JSON encoder. Keep field order, tags, custom marshalers and returned error text stable. Replay detects changes that affect a recorded command or terminal result. It cannot detect unrecorded side effects, prove arbitrary Go code deterministic or compare decisions beyond the recorded prefix.
+
+The [registry](internal/workflow/registry.go) rejects duplicate name/version pairs. Register incompatible changes under a new version and keep old implementations available while their executions are live. Existing workflows never fall through to the latest code. For a compatibility check, load saved histories and call `Replay` with the candidate implementation registered under the recorded version in a separate registry. This check does not append its proposals.
+
+The [prefix test](internal/workflow/prefix_test.go) constructs valid histories independently, then checks the next command and immutability at every stopping point. Its seeds include all success and failure combinations for four calls. To explore longer sequences, run the Go fuzzer.
+
+```sh
+go test ./internal/workflow -run '^$' -fuzz '^FuzzReplayPrefixes$' -fuzztime 20s
+```
 
 ## Failure tests and limits
 
@@ -64,7 +109,7 @@ The [contention test](internal/history/contention_test.go) pauses a writer halfw
 
 The [runner](scripts/test-history.sh) separately kills PostgreSQL, checks the exit code and restarts it with the same volume. A fresh reader loads the history without running migrations or writing events. The test compares the serialized histories before and after the crash. This assumes durable PostgreSQL settings and surviving storage.
 
-A history transaction cannot atomically include an HTTP request. When a payment commits externally and the worker dies before recording the result, a replacement may run the activity again. The eventual LedgerCore integration must reuse the payment's idempotency key and request body across that uncertainty. The current tests establish local history durability only.
+A history transaction cannot atomically include an HTTP request. When a payment commits externally and the worker dies before recording the result, a replacement may run the activity again. The eventual LedgerCore integration must reuse the payment's idempotency key and request body across that uncertainty. The current proof covers durable history and reuse of recorded results. An activity that succeeded externally but has no durable outcome can still run again.
 
 ## Measuring the write path
 

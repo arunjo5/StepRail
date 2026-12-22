@@ -78,7 +78,8 @@ type History struct {
 // LastSeq is the expected position for the next Append.
 func (h History) LastSeq() int64 { return int64(len(h.Events)) }
 
-func validName(s string) bool {
+// ValidName checks names and IDs before storing them in PostgreSQL text fields.
+func ValidName(s string) bool {
 	return strings.TrimSpace(s) != "" && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
@@ -89,9 +90,9 @@ func (e Event) validate() error {
 	var valid bool
 	switch e.Kind {
 	case WorkflowStarted:
-		valid = validName(e.Name) && e.Version > 0 && e.ScheduledSeq == 0
+		valid = ValidName(e.Name) && e.Version > 0 && e.ScheduledSeq == 0
 	case ActivityScheduled:
-		valid = validName(e.Name) && e.Version == 0 && e.ScheduledSeq == 0
+		valid = ValidName(e.Name) && e.Version == 0 && e.ScheduledSeq == 0
 	case ActivityCompleted, ActivityFailed:
 		valid = e.Name == "" && e.Version == 0 && e.ScheduledSeq > 0
 	case WorkflowCompleted, WorkflowFailed:
@@ -99,6 +100,29 @@ func (e Event) validate() error {
 	}
 	if !valid {
 		return fmt.Errorf("%w: unexpected kind or fields for %q", ErrInvalid, e.Kind)
+	}
+	return nil
+}
+
+// Validate checks a complete snapshot, including histories supplied for
+// offline replay. A result can only belong to the schedule that precedes it.
+func (h History) Validate() error {
+	if !ValidName(h.ID) || len(h.Events) == 0 {
+		return fmt.Errorf("%w: missing workflow ID or start", ErrInvalid)
+	}
+	var status Status
+	for i, r := range h.Events {
+		if r.Seq != int64(i)+1 {
+			return fmt.Errorf("%w: workflow %q expected sequence %d, got %d", ErrInvalid, h.ID, i+1, r.Seq)
+		}
+		next, err := transition(status, int64(i), r.Event)
+		if err != nil {
+			return fmt.Errorf("invalid history %q at %d: %w", h.ID, r.Seq, err)
+		}
+		status = next
+	}
+	if status != h.Status {
+		return fmt.Errorf("%w: workflow %q has status %q, expected %q", ErrInvalid, h.ID, h.Status, status)
 	}
 	return nil
 }

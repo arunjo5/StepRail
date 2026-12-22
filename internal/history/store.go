@@ -34,7 +34,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 // Start is safe to retry with the same ID, name, code version and input bytes,
 // even after the workflow has completed. A different request cannot reuse an ID.
 func (s *Store) Start(ctx context.Context, id, name string, version int, input json.RawMessage) error {
-	if !validName(id) {
+	if !ValidName(id) {
 		return fmt.Errorf("%w: invalid workflow ID", ErrInvalid)
 	}
 	event := Event{Kind: WorkflowStarted, Name: name, Version: version, Payload: input}
@@ -64,7 +64,7 @@ func (s *Store) Start(ctx context.Context, id, name string, version int, input j
 // retry at the original expectedSeq. On ErrConflict reload before deciding
 // what work remains. Blindly rebasing a stale batch can repeat an effect.
 func (s *Store) Append(ctx context.Context, id string, expectedSeq int64, events ...Event) error {
-	if len(events) == 0 || expectedSeq < 1 || !validName(id) {
+	if len(events) == 0 || expectedSeq < 1 || !ValidName(id) {
 		return fmt.Errorf("%w: append needs an ID, positive sequence and events", ErrInvalid)
 	}
 	// The observed prefix cannot change. If another writer extends it between
@@ -146,13 +146,6 @@ func (s *Store) Load(ctx context.Context, id string) (History, error) {
 			&r.ScheduledSeq, (*[]byte)(&r.Payload)); err != nil {
 			return History{}, err
 		}
-		if r.Seq != h.LastSeq()+1 {
-			return History{}, fmt.Errorf("invalid history %q: gap at %d", id, h.LastSeq()+1)
-		}
-		h.Status, err = transition(h.Status, h.LastSeq(), r.Event)
-		if err != nil {
-			return History{}, fmt.Errorf("invalid history %q at %d: %w", id, r.Seq, err)
-		}
 		h.Events = append(h.Events, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -160,6 +153,10 @@ func (s *Store) Load(ctx context.Context, id string) (History, error) {
 	}
 	if len(h.Events) == 0 {
 		return History{}, ErrNotFound
+	}
+	h.Status = h.Events[len(h.Events)-1].Kind.status()
+	if err := h.Validate(); err != nil {
+		return History{}, err
 	}
 	return h, nil
 }

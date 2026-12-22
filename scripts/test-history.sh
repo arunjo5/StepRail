@@ -22,10 +22,13 @@ compose exec -T postgres psql -XAt -U engine -d engine -c \
                    current_setting('synchronous_commit'))"
 go test -count=1 "$@" ./...
 
-# The recovery process only reads. Recreating the workflow here would hide data loss.
+# The replay example loses both its Go process and PostgreSQL. The independent
+# storage probe must read the original history before any recovery writes.
 probe=./internal/history/testdata/restart
-echo "Checking a waiting workflow across a PostgreSQL crash"
 before="$(go run "$probe" write)"
+echo "Running the payment replay example with simulated activities"
+go run ./examples/replay start
+echo "Killing PostgreSQL and restarting with the same volume"
 container="$(compose ps -q postgres)"
 compose kill -s SIGKILL postgres
 if [[ "$(docker wait "$container")" != 137 ]]; then
@@ -39,3 +42,4 @@ if [[ "$before" != "$after" ]]; then
     exit 1
 fi
 echo "PASS: PostgreSQL recovered the same workflow history after SIGKILL"
+go run ./examples/replay resume
