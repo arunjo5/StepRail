@@ -15,5 +15,29 @@ services:
       timeout: 3s
       retries: 30
 
+  coordinator:
+    build: .
+    entrypoint: ["/coordinator", "-listen", ":7233"]
+    command: ["-lease", "${STEPRAIL_LEASE:-3s}"]
+    environment:
+      DATABASE_URL: postgres://engine:engine@postgres:5432/engine?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1::7233"
+    healthcheck:
+      test: ["CMD", "/steprail", "-timeout", "1s", "health"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  worker:
+    build: .
+    entrypoint: ["/worker", "-addr", "coordinator:7233"]
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
 volumes:
   history:

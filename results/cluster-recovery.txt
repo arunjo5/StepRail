@@ -1,0 +1,10 @@
+Starting PostgreSQL, the coordinator and a worker
+accepted "recovery"
+2026/12/22 21:16:58 INFO activity running workflow=recovery seq=2
+Observed a heartbeat. Killing the first worker during authorize.
+PASS: the second worker reclaimed schedule 2 on attempt 2
+2026/12/22 21:17:02 INFO activity running workflow=recovery seq=4
+Killing the coordinator during capture
+PASS: the surviving worker reconnected and reclaimed schedule 4
+{"id":"recovery","status":"completed","seq":6,"result":"receipt_auth_7QKD6INU6O47"}
+PASS: one submission, two SIGKILLs, six events and one accepted result per activity

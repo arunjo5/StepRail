@@ -25,13 +25,16 @@ type key struct {
 	version int
 }
 
-type definition func(*Context, json.RawMessage) (history.Event, error)
+type definition struct {
+	validate func(json.RawMessage) error
+	run      func(*Context, json.RawMessage) (history.Event, error)
+}
 
 // Registry's zero value is ready to use. Each name and version can be bound
 // exactly once. A missing version must never fall through to newer code.
 type Registry struct {
 	mu   sync.RWMutex
-	defs map[key]definition
+	defs map[key]*definition
 }
 
 // Register adapts a typed workflow to the JSON stored in history. Returning
@@ -44,13 +47,18 @@ func Register[I, O any](r *Registry, name string, version int, fn func(*Context,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.defs == nil {
-		r.defs = make(map[key]definition)
+		r.defs = make(map[key]*definition)
 	}
 	k := key{name, version}
 	if _, ok := r.defs[k]; ok {
 		return fmt.Errorf("workflow %q v%d already registered", name, version)
 	}
-	r.defs[k] = func(c *Context, raw json.RawMessage) (history.Event, error) {
+	d := &definition{}
+	d.validate = func(raw json.RawMessage) error {
+		_, err := decode[I](raw)
+		return err
+	}
+	d.run = func(c *Context, raw json.RawMessage) (history.Event, error) {
 		input, err := decode[I](raw)
 		if err != nil {
 			return history.Event{}, fmt.Errorf("input at event 1: %w", err)
@@ -67,10 +75,30 @@ func Register[I, O any](r *Registry, name string, version int, fn func(*Context,
 		}
 		return history.Event{Kind: kind, Payload: payload}, nil
 	}
+	r.defs[k] = d
 	return nil
 }
 
-func (r *Registry) lookup(name string, version int) definition {
+// ValidateInput rejects unknown versions and incompatible JSON before a
+// workflow ID is committed. It never runs workflow code or an activity.
+func (r *Registry) ValidateInput(name string, version int, input json.RawMessage) (err error) {
+	d := r.lookup(name, version)
+	if d == nil {
+		return ErrNotRegistered
+	}
+	if !json.Valid(input) {
+		return ErrCodec
+	}
+	// A user-defined UnmarshalJSON can panic, just as it can during Replay.
+	defer func() {
+		if recover() != nil {
+			err = ErrCodec
+		}
+	}()
+	return d.validate(input)
+}
+
+func (r *Registry) lookup(name string, version int) *definition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.defs[key{name, version}]

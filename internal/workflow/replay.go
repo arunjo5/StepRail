@@ -111,8 +111,8 @@ func (r *Registry) Replay(h history.History) (next *history.Event, err error) {
 		return nil, err
 	}
 	start := h.Events[0]
-	fn := r.lookup(start.Name, start.Version)
-	if fn == nil {
+	def := r.lookup(start.Name, start.Version)
+	if def == nil {
 		return nil, fmt.Errorf("workflow %q: %w: %q v%d", h.ID, ErrNotRegistered, start.Name, start.Version)
 	}
 	run := &cursor{events: h.Events, pos: 1}
@@ -126,7 +126,7 @@ func (r *Registry) Replay(h history.History) (next *history.Event, err error) {
 			err = fmt.Errorf("workflow %q (%s v%d): %w", h.ID, start.Name, start.Version, err)
 		}
 	}()
-	terminal, err := fn(&Context{run}, start.Payload)
+	terminal, err := def.run(&Context{run}, start.Payload)
 	if err != nil {
 		return nil, err
 	}

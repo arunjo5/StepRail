@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package steprail.v1;
+option go_package = "execengine/internal/rpc";
+
+// Payloads are JSON bytes. Converting through a protobuf Struct would lose
+// the original encoding and precision of large integer cents.
+service Engine {
+  rpc Start(StartRequest) returns (Ack);
+  rpc Describe(WorkflowID) returns (Execution);
+  rpc Poll(PollRequest) returns (PollResponse);
+  rpc Heartbeat(Lease) returns (Ack);
+  rpc Complete(CompleteRequest) returns (Ack);
+}
+
+message Ack {}
+
+message StartRequest {
+  string workflow_id = 1;
+  string name = 2;
+  int32 version = 3;
+  bytes input = 4;
+}
+
+message WorkflowID {
+  string workflow_id = 1;
+}
+
+message Execution {
+  string status = 1;
+  int64 seq = 2;
+  string activity = 3; // Set while waiting.
+  bytes result = 4;   // Terminal JSON result or failure.
+}
+
+message PollRequest {
+  string worker_id = 1;
+  repeated string names = 2;
+}
+
+message PollResponse {
+  Task task = 1; // Absent if no matching task is ready.
+}
+
+message Task {
+  Lease lease = 1;
+  string name = 2;
+  bytes input = 3;
+  int64 lease_millis = 4;
+}
+
+// Workflow ID and schedule sequence identify the logical activity.
+// Worker ID and attempt fence off old owners after a redelivery.
+message Lease {
+  string workflow_id = 1;
+  int64 seq = 2;
+  string worker_id = 3;
+  int64 attempt = 4;
+}
+
+message CompleteRequest {
+  Lease lease = 1;
+  bytes payload = 2;
+  bool failed = 3;
+}

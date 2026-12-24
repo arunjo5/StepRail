@@ -1,26 +1,45 @@
 Starting an isolated PostgreSQL instance for history tests
 go version go1.26.3 darwin/arm64
 PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1), fsync=on, synchronous_commit=on
+?   	execengine/cmd/coordinator	[no test files]
+?   	execengine/cmd/steprail	[no test files]
+?   	execengine/cmd/worker	[no test files]
+?   	execengine/examples/payment	[no test files]
+?   	execengine/examples/replay	[no test files]
+PASS
+ok  	execengine/internal/coordinator	0.197s
 goos: darwin
 goarch: arm64
 pkg: execengine/internal/history
 cpu: Apple M5 Pro
-BenchmarkInsert/explicit-18   	    1000	    784520 ns/op
-BenchmarkInsert/explicit-18   	    1000	    765703 ns/op
-BenchmarkInsert/explicit-18   	    1000	    763633 ns/op
-BenchmarkInsert/explicit-18   	    1000	    771629 ns/op
-BenchmarkInsert/explicit-18   	    1000	    777772 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    295364 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    291833 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    299051 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    280918 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    300508 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2142098 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2118151 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2108235 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2100047 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2189486 ns/op
+BenchmarkInsert/explicit-18   	    1000	    954400 ns/op
+BenchmarkInsert/explicit-18   	    1000	    915394 ns/op
+BenchmarkInsert/explicit-18   	    1000	    833423 ns/op
+BenchmarkInsert/explicit-18   	    1000	    792757 ns/op
+BenchmarkInsert/explicit-18   	    1000	    777480 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    301939 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    439561 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    670277 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    293910 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    309595 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2152721 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2536190 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2320474 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2529900 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2093520 ns/op
 PASS
-ok  	execengine/internal/history	17.575s
-Checking a waiting workflow across a PostgreSQL crash
+ok  	execengine/internal/history	18.302s
+?   	execengine/internal/rpc	[no test files]
+?   	execengine/internal/testdb	[no test files]
+PASS
+ok  	execengine/internal/worker	0.211s
+PASS
+ok  	execengine/internal/workflow	0.157s
+Running the payment replay example with simulated activities
+Recorded authorize(2500) → "auth_U6BEBSM72OIN" at event 3
+Workflow process killed after recording authorization
+Killing PostgreSQL and restarting with the same volume
 PASS: PostgreSQL recovered the same workflow history after SIGKILL
+Replayed authorize from history → scheduled capture("auth_U6BEBSM72OIN") at event 4
+PASS: replay matched the completed history without repeating an activity
+PASS: rejected a one-cent code change: workflow "replay-payment" (payment v1): workflow diverged from history at event 2: ActivityScheduled "authorize" payload changed

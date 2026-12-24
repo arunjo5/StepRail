@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"execengine/examples/payment"
 	"execengine/internal/history"
 	"execengine/internal/workflow"
 
@@ -49,7 +50,7 @@ func main() {
 	defer pool.Close()
 	store := history.New(pool)
 	var r workflow.Registry
-	check(workflow.Register(&r, "payment", 1, Payment))
+	check(workflow.Register(&r, "payment", 1, payment.Workflow))
 
 	switch os.Args[1] {
 	case "authorize":
@@ -99,7 +100,7 @@ func resume(ctx context.Context, r *workflow.Registry, store *history.Store) {
 	// Test an incompatible deployment against the same history, read-only.
 	var changed workflow.Registry
 	check(workflow.Register(&changed, "payment", 1, func(c *workflow.Context, cents int64) (string, error) {
-		return Payment(c, cents+1)
+		return payment.Workflow(c, cents+1)
 	}))
 	next, err = changed.Replay(h)
 	if next != nil || !errors.Is(err, workflow.ErrNondeterminism) {

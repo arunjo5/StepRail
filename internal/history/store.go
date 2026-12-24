@@ -15,6 +15,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+//go:embed tasks.sql
+var taskSchema string
+
 // Store shares its caller's connection pool.
 type Store struct{ pool *pgxpool.Pool }
 
@@ -26,7 +29,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtext('execengine.history'))"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		_, err := tx.Exec(ctx, schema+"\n"+taskSchema)
 		return err
 	})
 }

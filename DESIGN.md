@@ -2,7 +2,7 @@
 
 ## Atomic history writes
 
-Consider a workflow waiting for a payment activity. Its first two records are durable. A worker wants to append the last two in one transaction.
+Consider a workflow waiting for a payment activity. Its first two records are durable. In the [storage crash test](internal/history/crash_test.go), a local writer appends the last two in one transaction.
 
 | Sequence | Event | Data | Resulting status |
 | --- | --- | --- | --- |
@@ -11,7 +11,9 @@ Consider a workflow waiting for a payment activity. Its first two records are du
 | 3 | `ActivityCompleted` | Reference to event 2 and result | Running |
 | 4 | `WorkflowCompleted` | Workflow result | Completed |
 
-If the worker dies while writing event 3, recovery sees events 1 and 2. If PostgreSQL commits and the worker dies before reporting success, recovery sees all four. When the commit outcome is unknown, retrying the original append at position 2 is safe. Either it commits once or the store returns `ErrConflict`. The caller must then inspect history to learn which decision won. A conflict alone cannot establish that its own batch committed.
+If the writer dies while writing event 3, recovery sees events 1 and 2. If PostgreSQL commits and the writer dies before reporting success, recovery sees all four. When the commit outcome is unknown, retrying the original append at position 2 is safe. Either it commits once or the store returns `ErrConflict`. The caller must then inspect history to learn which decision won. A conflict alone cannot establish that its own batch committed.
+
+In the [running cluster](#distributed-execution), the coordinator commits event 3 together with a task to replay the workflow. If it crashes before event 4, a replacement can claim that task and determine how the workflow should end.
 
 ## One source of truth
 
@@ -31,9 +33,59 @@ PostgreSQL `json` validates input and preserves the original text. `jsonb` would
 
 `Append` reads the tail at PostgreSQL's default `READ COMMITTED` isolation level. It checks the expected position and validates all transitions before writing. This read can safely happen outside the write transaction because only the suffix can change. Two writers that see the same tail must both insert at the same next position. The unique index makes one wait for the other. If the first commits, the second sees a conflict. If the first rolls back, the second can claim the position.
 
-A single `INSERT` uses PostgreSQL's implicit transaction. This saves the two round trips for `BEGIN` and `COMMIT`. Multiple events still share one explicit transaction, so any failed insert rolls back the whole batch. This relies on the current single-table write. If scheduling an activity later involves a separate task row, both writes must commit together.
+A single `INSERT` uses PostgreSQL's implicit transaction. This saves the two round trips for `BEGIN` and `COMMIT`. Multiple events still share one explicit transaction, so any failed insert rolls back the whole batch. The task projection runs inside the inserting statement. A trigger failure rolls back the event too.
 
 This avoids a coordinator lock and a global counter. A PostgreSQL sequence would also consume numbers on rollback, leaving gaps. The startup advisory lock only serializes schema initialization.
+
+## Distributed execution
+
+The coordinator runs workflow code and owns the database connections. Workers pull activities over [gRPC](proto/engine.proto), advertising the names they can execute. Each worker runs one handler at a time. A worker can disappear without unregistering, and the coordinator keeps no membership list to reconstruct. JSON travels as bytes to preserve the input encoding and integer precision.
+
+### Atomic handoff
+
+Publishing a task after committing its schedule leaves a crash window. Publishing first can expose work whose transaction later rolls back. Instead, an [insert trigger](internal/history/tasks.sql) updates a small table in the same PostgreSQL transaction as the immutable event. A reader can see either side of the handoff, never an intermediate state.
+
+| History tail | Row in `workflow_tasks` | Who can claim it |
+| --- | --- | --- |
+| Workflow started or activity outcome recorded | Decision at this sequence | Coordinator |
+| Activity scheduled | Named activity at this sequence | Worker with that handler |
+| Workflow completed or failed | No row | Nobody |
+
+The one-row-per-workflow design relies on sequential execution. The row points to the input in history. Only the current owner, deadline and attempt change during delivery. A migration backfills the last event for each existing execution once, including any pending schedule. Later startups preserve live claims. Replaying a workflow requires only the event stream.
+
+The [decision loop](internal/coordinator/decisions.go) scans at startup, drains runnable work and checks again after idle periods. A local wake-up after a start or completion reduces latency. A lost notification costs at most the next polling interval when idle. Replay runs without holding a database transaction. A replay error leaves history intact and the decision becomes eligible again when its lease expires. Workflow code must be trusted and terminate or suspend so a blocked function cannot stall the decision loop.
+
+### Leases and stale results
+
+1. A [claim](internal/history/tasks.go) chooses ready work ordered by availability and workflow ID. `FOR UPDATE SKIP LOCKED` lets another poller take unrelated work. One statement sets the owner, increments the attempt and moves `available_at` to the deadline. No row lock is held while the activity runs.
+2. PostgreSQL's clock determines eligibility and expiration. The default lease is three seconds. The coordinator renews long decisions and a [worker](internal/worker/worker.go) sends a heartbeat after one third of each lease. The worker budgets time from when it sent the request, so network latency consumes part of its budget. An uncertain renewal cancels the handler. Handlers must honor their context.
+3. A heartbeat or completion must match the workflow ID, sequence, worker ID and attempt. The store locks that row before testing the deadline. A late result cannot win by arriving before expiry and waiting on a lock until after it. `Finish` holds the lock through the history insert and task update. Expired attempts and already consumed completions return gRPC `FailedPrecondition`.
+4. If the response to a completion is lost, the worker polls again. A committed result has already advanced the workflow. An uncommitted result leaves the schedule available for redelivery after expiration. A returned handler error is a recorded business failure. A panic, malformed output or transport error leaves the outcome uncertain.
+
+For example, a worker can lose the lease for event 2 on attempt 1, then reclaim event 2 with the same worker ID on attempt 2. The old request has the correct history position and owner. The attempt number still rejects it. This is why checking the last history sequence alone is insufficient for distributed execution. The coordinator commits through `Finish`. The simpler `Append` and `Registry.Advance` interfaces are for trusted local use outside a running cluster.
+
+The effect identity is the pair of workflow ID and schedule sequence. The attempt belongs to delivery and must stay out of an external idempotency key. A worker can change while the same payment remains in flight. Leasing limits whose result is accepted. A remote service still needs its own idempotency guarantee to prevent duplicate effects.
+
+### Run and inspect a cluster
+
+Use `docker compose up --build -d --wait --scale worker=2`. The coordinator listens on port 7233 inside the Compose network. Use `docker compose port coordinator 7233` for the dynamically assigned loopback address. The RPCs use plaintext and assume a trusted local network.
+
+```sh
+docker compose exec -T coordinator /steprail -id demo-1 -cents 2500 start
+docker compose exec -T coordinator /steprail -id demo-1 status
+docker compose exec -T coordinator /steprail -id demo-1 wait
+docker compose logs worker
+docker compose down
+```
+
+The client command `run` combines `start` and `wait`. A client deadline ends the wait while the durable execution continues. `cmd/coordinator`, `cmd/worker` and `cmd/steprail` also build locally with `go build -o bin/ ./cmd/...`. Only the coordinator needs `DATABASE_URL`.
+
+The generated Go bindings are included. To regenerate with protoc and the Go plugins installed, run the following from the repository root.
+
+```sh
+protoc -I . --go_out=. --go_opt=module=execengine \
+  --go-grpc_out=. --go-grpc_opt=module=execengine proto/engine.proto
+```
 
 ## Transition rules
 
@@ -52,13 +104,13 @@ Only one activity can be outstanding. Its schedule sequence identifies it even i
 
 ## Deterministic replay
 
-The [payment workflow](examples/replay/payment.go) keeps an authorization ID in a local variable. Saving that variable in a checkpoint would require choosing restart points, serializing enough state to reconstruct control flow and migrating that state when the function changes. Instead, StepRail records the inputs and outcomes that drove the function. A new process can reconstruct the local variable by running the same code from the beginning.
+The [payment workflow](examples/payment/workflow.go) keeps an authorization ID in a local variable. Saving that variable in a checkpoint would require choosing restart points, serializing enough state to reconstruct control flow and migrating that state when the function changes. Instead, StepRail records the inputs and outcomes that drove the function. A new process can reconstruct the local variable by running the same code from the beginning.
 
 The tradeoff is replay cost. Each pass reads and validates the full history and reexecutes the workflow logic. For a sequential workflow with constant work per call, a pass over *n* events takes linear time and space. Replaying after every result makes the total work quadratic over a long execution. This implementation favors short workflows and keeps the original event history available for inspection.
 
 ### From a recorded result to a new decision
 
-The [demo](examples/replay/main.go) uses two activities. The workflow requests them and the demo supplies their outcomes. Only the simulated authorization activity generates a random token.
+The [standalone replay example](examples/replay/main.go) uses two activities. The workflow requests them and the demo supplies their outcomes. Only the simulated authorization activity generates a random token.
 
 | Last durable event | What the next replay does |
 | --- | --- |
@@ -69,7 +121,7 @@ The [demo](examples/replay/main.go) uses two activities. The workflow requests t
 | 5. Capture succeeds with a receipt | Proposes workflow completion with that receipt |
 | 6. Workflow completes | Verifies both requests and the terminal result, then returns no work |
 
-The script kills the workflow process after event 3, checks the exit signal, then kills PostgreSQL and starts it on the same volume. A fresh process knows only the workflow ID, code and database address. It must propose capture with the recorded token. The same run tests an incompatible change from 2,500 to 2,501 cents against the finished history. Replay stops at the authorization request, before consuming its result.
+The [history test script](scripts/test-history.sh) kills the workflow process after event 3, checks the exit signal, then kills PostgreSQL and starts it on the same volume. A fresh process knows only the workflow ID, code and database address. It must propose capture with the recorded token. The same run tests an incompatible change from 2,500 to 2,501 cents against the finished history. Replay stops at the authorization request, before consuming its result.
 
 ### One decision per pass
 
@@ -103,6 +155,10 @@ go test ./internal/workflow -run '^$' -fuzz '^FuzzReplayPrefixes$' -fuzztime 20s
 
 ## Failure tests and limits
 
+The [cluster test](scripts/test-cluster.sh) submits one payment to a fresh Docker Compose project. With a one-second lease, it waits for both a running handler and a confirmed renewal, kills the first worker, and checks that the second worker acquires authorization at sequence 2 on attempt 2. It kills the coordinator during capture, waits for the lease to expire in PostgreSQL and starts the same coordinator container again. The survivor must reconnect and acquire sequence 4 on attempt 2. Both kills must exit with code 137. The final check compares the six events, schedule references, authorization token, receipt, client result and empty task table. The activities are simulated.
+
+[Coordinator tests](internal/coordinator/server_test.go) exercise the RPC protocol with PostgreSQL, including a failed payment and the recovery of an abandoned decision. A [two-worker test](internal/coordinator/parallel_test.go) blocks one activity until an unrelated workflow finishes on the other worker. [Worker tests](internal/worker/worker_test.go) use a virtual clock to check heartbeats, cancellation, lost replies and reconnection backoff. [Store tests](internal/history/tasks_test.go) cover live migration, concurrent claiming and stale attempts.
+
 The [writer tests](internal/history/crash_test.go) use a test-only pgx tracer to suspend a child process after the first insert, just before sending `COMMIT`, or after PostgreSQL confirms it. They also cover a lost response after a single autocommitted insert. The parent waits for that exact point, sends `SIGKILL`, verifies the exit signal and checks the result through an independent connection. A missed kill fails the test.
 
 The [contention test](internal/history/contention_test.go) pauses a writer halfway through recording success. Another writer tries to record failure at the same position. The test waits until `pg_blocking_pids` confirms the second writer is blocked, then checks that an independent reader still sees only the original history. After killing the first writer, it requires the second writer's full batch and verifies every event. This catches accidental partial commits and stalled recovery.
@@ -114,9 +170,9 @@ A history transaction cannot atomically include an HTTP request. When a payment 
 ## Measuring the write path
 
 ```sh
-./scripts/test-history.sh -bench . -benchtime=1000x -count=5
+./scripts/test-history.sh -run '^$' -bench . -benchtime=1000x -count=5
 ```
 
-The [benchmarks](internal/history/benchmark_test.go) run serially against local PostgreSQL in Docker. `BenchmarkInsert` compares the same insert with explicit transaction commands and with autocommit. `BenchmarkPaymentHistory` writes the four events from the example using `Start`, a one-event `Append` and a two-event `Append`. Neither benchmark runs an activity. Setup and final row count checks are outside the timed loop.
+The [benchmarks](internal/history/benchmark_test.go) run serially against local PostgreSQL in Docker with the task trigger enabled. `BenchmarkInsert` compares the same insert with explicit transaction commands and with autocommit. `BenchmarkPaymentHistory` writes the four events from the atomic history example using `Start`, a one-event `Append` and a two-event `Append`. Neither benchmark runs an activity. Setup and final row count checks are outside the timed loop.
 
-Each line in the [recorded run](results/history-darwin-arm64.txt) reports the mean duration of 1,000 operations. Taking the middle of the five means gives 771,629 ns for the explicit transaction, 295,364 ns for autocommit and 2,118,151 ns for storing the four-event history. The isolated insert comparison measures the cost of extra client round trips on this machine. Network latency and disk sync times affect the result.
+Each line in the [recorded run](results/history-darwin-arm64.txt) reports the mean duration of 1,000 operations. Taking the middle of the five means gives 833,423 ns for the explicit transaction, 309,595 ns for autocommit and 2,320,474 ns for storing the four-event history. The isolated insert comparison measures the cost of extra client round trips on this machine. Network latency and disk sync times affect the result.
