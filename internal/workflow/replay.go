@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 
 	"execengine/internal/history"
@@ -20,53 +19,25 @@ type cursor struct {
 	stop   *interruption
 }
 
-// ActivityError is a recorded failure the workflow can handle like any Go error.
-type ActivityError struct {
-	Name         string
-	ScheduledSeq int64
-	Payload      json.RawMessage
-}
-
-func (e *ActivityError) Error() string {
-	return fmt.Sprintf("activity %q at event %d failed: %s", e.Name, e.ScheduledSeq, e.Payload)
-}
-
-// Activity reuses a recorded outcome or suspends the workflow. Suspension is
-// invisible to business error handling and never runs an activity handler.
-func Activity[T any](c *Context, name string, input any) (T, error) {
-	if c.stop != nil {
-		panic(c.stop)
-	}
-	if !history.ValidName(name) {
-		c.suspend(nil, fmt.Errorf("%w: invalid activity name", history.ErrInvalid))
-	}
-	payload, err := json.Marshal(input)
-	if err != nil {
-		c.suspend(nil, fmt.Errorf("%w: input to %q: %w", ErrCodec, name, err))
-	}
-	c.command(history.Event{Kind: history.ActivityScheduled, Name: name, Payload: payload})
+// await consumes a schedule and its matching outcome. History validation
+// guarantees that the next event, if present, resolves this exact schedule.
+func (c *cursor) await(schedule history.Event) history.Record {
+	c.command(schedule)
 	if c.pos == len(c.events) {
 		// The schedule is already durable. Only an outcome can make progress.
 		c.suspend(nil, nil)
 	}
-
-	// History validation guarantees that this outcome refers to our schedule.
 	outcome := c.events[c.pos]
 	c.pos++
-	if outcome.Kind == history.ActivityFailed {
-		var zero T
-		return zero, &ActivityError{name, outcome.ScheduledSeq, bytes.Clone(outcome.Payload)}
-	}
-	value, err := decode[T](outcome.Payload)
-	if err != nil {
-		c.suspend(nil, fmt.Errorf("result of %q at event %d: %w", name, outcome.Seq, err))
-	}
-	return value, nil
+	return outcome
 }
 
 // command compares both calls and returns. This catches an early return, an
 // extra call, and a changed result even when all activity calls still match.
 func (c *cursor) command(proposed history.Event) {
+	if c.stop != nil {
+		panic(c.stop)
+	}
 	if c.pos == len(c.events) {
 		c.suspend(&proposed, nil)
 	}
@@ -75,9 +46,20 @@ func (c *cursor) command(proposed history.Event) {
 		c.suspend(nil, fmt.Errorf("%w at event %d: recorded %s, proposed %s",
 			ErrNondeterminism, record.Seq, describe(record.Event), describe(proposed)))
 	}
-	if !bytes.Equal(record.Payload, proposed.Payload) {
-		c.suspend(nil, fmt.Errorf("%w at event %d: %s payload changed",
-			ErrNondeterminism, record.Seq, describe(proposed)))
+	var changed string
+	switch {
+	case !bytes.Equal(record.Payload, proposed.Payload):
+		changed = "payload"
+	case record.Delay != proposed.Delay:
+		changed = "delay"
+	case record.Options != proposed.Options:
+		changed = "options"
+	case record.FirstScheduledSeq != proposed.FirstScheduledSeq:
+		changed = "retry identity"
+	}
+	if changed != "" {
+		c.suspend(nil, fmt.Errorf("%w at event %d: %s %s changed",
+			ErrNondeterminism, record.Seq, describe(proposed), changed))
 	}
 	c.pos++
 }

@@ -1,0 +1,20 @@
+Starting two delayed payments in a fresh cluster
+accepted "future"
+accepted "overdue"
+{"id":"future","status":"sleeping","seq":2,"deadline":"2026-12-24T10:04:09.093036Z"}
+{"id":"overdue","status":"sleeping","seq":2,"deadline":"2026-12-24T10:03:56.151307Z"}
+Killing the coordinator, worker and PostgreSQL with both timers pending
+PASS: original deadlines survived and the overdue timer fired on restart
+Milliseconds from coordinator restart request to overdue firing: 98.397
+Two authorization attempts timed out. Killing the coordinator during backoff
+{"id":"overdue","status":"completed","seq":16,"result":"receipt_auth_DAARAVPXEHTT"}
+{"id":"future","status":"completed","seq":8,"result":"receipt_auth_G7KW4H654NP5"}
+PASS: the 1s and 2s backoffs survived replay and all three schedules shared one activity identity
+Lateness relative to the original database deadlines (milliseconds)
+future|3|TimerFired|44.369
+overdue|3|TimerFired|3118.154
+overdue|5|ActivityTimedOut|37.103
+overdue|7|TimerFired|49.740
+overdue|9|ActivityTimedOut|45.813
+overdue|11|TimerFired|19.333
+PASS: four timers fired once each, two attempts timed out, both payments completed

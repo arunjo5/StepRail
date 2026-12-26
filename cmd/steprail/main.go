@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"execengine/examples/payment"
 	"execengine/internal/rpc"
 
 	"google.golang.org/grpc"
@@ -22,11 +23,15 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:7233", "coordinator address")
 	id := flag.String("id", "", "unique payment workflow ID")
 	cents := flag.Int64("cents", 2500, "payment amount in cents")
+	after := flag.Duration("after", 0, "schedule a delayed payment with retries (e.g. 10s)")
 	timeout := flag.Duration("timeout", 30*time.Second, "total RPC deadline")
 	flag.Parse()
 	log.SetFlags(0)
 	if flag.NArg() != 1 || (*id == "" && flag.Arg(0) != "health") {
-		log.Fatal("usage: steprail -id ID [-cents N] run|start|status|wait")
+		log.Fatal("usage: steprail -id ID [-cents N] [-after D] run|start|status|wait")
+	}
+	if *after < 0 || *after%time.Millisecond != 0 {
+		log.Fatal("delay must be a nonnegative whole number of milliseconds")
 	}
 	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -35,12 +40,12 @@ func main() {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	if err := run(ctx, conn, flag.Arg(0), *id, *cents); err != nil {
+	if err := run(ctx, conn, flag.Arg(0), *id, *cents, *after); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents int64) error {
+func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents int64, after time.Duration) error {
 	client := rpc.NewEngineClient(conn)
 	switch command {
 	case "health":
@@ -53,9 +58,17 @@ func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents i
 		}
 		return nil
 	case "start", "run":
-		_, err := client.Start(ctx, &rpc.StartRequest{
+		req := &rpc.StartRequest{
 			WorkflowId: id, Name: "payment", Version: 1, Input: []byte(strconv.FormatInt(cents, 10)),
-		}, grpc.WaitForReady(true))
+		}
+		if after > 0 {
+			input, err := json.Marshal(payment.ScheduledInput{Cents: cents, After: after})
+			if err != nil {
+				return err
+			}
+			req.Version, req.Input = 2, input
+		}
+		_, err := client.Start(ctx, req, grpc.WaitForReady(true))
 		if err != nil {
 			return err
 		}
@@ -74,13 +87,18 @@ func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents i
 			return err
 		}
 		if command == "status" || state.Status == "completed" || state.Status == "failed" {
+			var deadline string
+			if state.DeadlineUnixMicros != 0 {
+				deadline = time.UnixMicro(state.DeadlineUnixMicros).UTC().Format(time.RFC3339Nano)
+			}
 			return json.NewEncoder(os.Stdout).Encode(struct {
 				ID       string          `json:"id"`
 				Status   string          `json:"status"`
 				Seq      int64           `json:"seq"`
 				Activity string          `json:"activity,omitempty"`
+				Deadline string          `json:"deadline,omitempty"`
 				Result   json.RawMessage `json:"result,omitempty"`
-			}{id, state.Status, state.Seq, state.Activity, state.Result})
+			}{id, state.Status, state.Seq, state.Activity, deadline, state.Result})
 		}
 		select {
 		case <-ctx.Done():

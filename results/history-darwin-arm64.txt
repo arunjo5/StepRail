@@ -7,39 +7,39 @@ PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1), fsync=on, synchronous_commit=on
 ?   	execengine/examples/payment	[no test files]
 ?   	execengine/examples/replay	[no test files]
 PASS
-ok  	execengine/internal/coordinator	0.197s
+ok  	execengine/internal/coordinator	0.321s
 goos: darwin
 goarch: arm64
 pkg: execengine/internal/history
 cpu: Apple M5 Pro
-BenchmarkInsert/explicit-18   	    1000	    954400 ns/op
-BenchmarkInsert/explicit-18   	    1000	    915394 ns/op
-BenchmarkInsert/explicit-18   	    1000	    833423 ns/op
-BenchmarkInsert/explicit-18   	    1000	    792757 ns/op
-BenchmarkInsert/explicit-18   	    1000	    777480 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    301939 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    439561 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    670277 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    293910 ns/op
-BenchmarkInsert/autocommit-18 	    1000	    309595 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2152721 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2536190 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2320474 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2529900 ns/op
-BenchmarkPaymentHistory-18    	    1000	   2093520 ns/op
+BenchmarkInsert/explicit-18   	    1000	    781955 ns/op
+BenchmarkInsert/explicit-18   	    1000	    776944 ns/op
+BenchmarkInsert/explicit-18   	    1000	    787420 ns/op
+BenchmarkInsert/explicit-18   	    1000	    762275 ns/op
+BenchmarkInsert/explicit-18   	    1000	    749875 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    299398 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    304918 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    300540 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    309817 ns/op
+BenchmarkInsert/autocommit-18 	    1000	    305572 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2182521 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2165917 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2270296 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2154174 ns/op
+BenchmarkPaymentHistory-18    	    1000	   2145347 ns/op
 PASS
-ok  	execengine/internal/history	18.302s
+ok  	execengine/internal/history	16.728s
 ?   	execengine/internal/rpc	[no test files]
 ?   	execengine/internal/testdb	[no test files]
 PASS
-ok  	execengine/internal/worker	0.211s
+ok  	execengine/internal/worker	0.236s
 PASS
-ok  	execengine/internal/workflow	0.157s
+ok  	execengine/internal/workflow	0.171s
 Running the payment replay example with simulated activities
-Recorded authorize(2500) → "auth_U6BEBSM72OIN" at event 3
+Recorded authorize(2500) → "auth_DUDJJJDSBKP2" at event 3
 Workflow process killed after recording authorization
 Killing PostgreSQL and restarting with the same volume
 PASS: PostgreSQL recovered the same workflow history after SIGKILL
-Replayed authorize from history → scheduled capture("auth_U6BEBSM72OIN") at event 4
+Replayed authorize from history → scheduled capture("auth_DUDJJJDSBKP2") at event 4
 PASS: replay matched the completed history without repeating an activity
 PASS: rejected a one-cent code change: workflow "replay-payment" (payment v1): workflow diverged from history at event 2: ActivityScheduled "authorize" payload changed

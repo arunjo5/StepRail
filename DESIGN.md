@@ -47,8 +47,9 @@ Publishing a task after committing its schedule leaves a crash window. Publishin
 
 | History tail | Row in `workflow_tasks` | Who can claim it |
 | --- | --- | --- |
-| Workflow started or activity outcome recorded | Decision at this sequence | Coordinator |
-| Activity scheduled | Named activity at this sequence | Worker with that handler |
+| Workflow started, activity resolved or timer fired | Decision at this sequence | Coordinator |
+| Activity scheduled | Named activity, optional fixed deadline | Worker with that handler before expiry |
+| Timer started | Wait until a fixed deadline | Coordinator deadline scan |
 | Workflow completed or failed | No row | Nobody |
 
 The one-row-per-workflow design relies on sequential execution. The row points to the input in history. Only the current owner, deadline and attempt change during delivery. A migration backfills the last event for each existing execution once, including any pending schedule. Later startups preserve live claims. Replaying a workflow requires only the event stream.
@@ -64,7 +65,46 @@ The [decision loop](internal/coordinator/decisions.go) scans at startup, drains 
 
 For example, a worker can lose the lease for event 2 on attempt 1, then reclaim event 2 with the same worker ID on attempt 2. The old request has the correct history position and owner. The attempt number still rejects it. This is why checking the last history sequence alone is insufficient for distributed execution. The coordinator commits through `Finish`. The simpler `Append` and `Registry.Advance` interfaces are for trusted local use outside a running cluster.
 
-The effect identity is the pair of workflow ID and schedule sequence. The attempt belongs to delivery and must stay out of an external idempotency key. A worker can change while the same payment remains in flight. Leasing limits whose result is accepted. A remote service still needs its own idempotency guarantee to prevent duplicate effects.
+The effect identity is the pair of workflow ID and **first schedule sequence**. A retry can have a new schedule, and a worker can change during delivery. Neither change should create a new external idempotency key. Leasing limits whose result is accepted. A remote service still needs its own idempotency guarantee to prevent duplicate effects.
+
+## Durable timers and retries
+
+The [scheduled payment](examples/payment/scheduled.go) adds a delay and a retry policy in version 2. Version 1 remains registered for existing payments. A workflow expresses both waits in ordinary Go.
+
+```go
+workflow.Sleep(ctx, in.After)
+authorization, err := workflow.ActivityWithOptions[string](ctx, "authorize", in.Cents, workflow.ActivityOptions{
+    Timeout: 2 * time.Second, MaxAttempts: 3,
+    InitialBackoff: time.Second, MaxBackoff: 2 * time.Second,
+})
+```
+
+### Which clock decides
+
+`Sleep` proposes a `TimerStarted` event and suspends. The database computes the deadline from the event's original `recorded_at` plus the delay. The [task projection](internal/history/tasks.sql) persists that timestamp atomically with the event. A restart keeps the original deadline, including time spent offline. No goroutine or worker has to stay alive for an individual timer.
+
+One [coordinator loop](internal/coordinator/decisions.go) scans at startup and every 50 ms, independently of workflow replay. A partial index contains only tasks with deadlines. [FireDue](internal/history/tasks.go) locks up to 64 due rows using `SKIP LOCKED` and inserts their outcomes in a single statement. The coordinator drains additional batches immediately. A crash before commit leaves the same deadlines available. After commit each outcome has already replaced its wait with a decision. Replay consumes `TimerFired` and proceeds without reading a clock.
+
+PostgreSQL wall time is authoritative. A clock adjustment changes when a deadline becomes eligible. The scan interval affects latency and is no upper bound under load or during an outage. Timers and timeout settings use positive whole milliseconds. Invalid settings stop replay before issuing work.
+
+### Lease expiry, timeout and retry
+
+| What happened | Durable change | What runs next |
+| --- | --- | --- |
+| Worker stopped renewing a lease | No new event | Another delivery of the same schedule |
+| Schedule reached its timeout, even without a worker | `ActivityTimedOut` | Replay applies the retry policy |
+| Handler returned an error | `ActivityFailed` | Replay applies the retry policy |
+| Handler succeeded in time | `ActivityCompleted` | Replay returns the value to Go code |
+
+`Timeout` limits one schedule from creation through queueing and execution. A heartbeat extends only the lease. The worker receives the remaining budget at poll time and deducts transit time by counting from the request send. Handler cancellation is cooperative. The database enforces the deadline independently, even if a handler ignores cancellation.
+
+A completion wins if it locks the current task and passes both time checks before expiry. It holds that lock through commit, so the scanner skips the row. If the worker gets the lock too late, the store rejects its result even if the scanner has yet to run. Only the scanner can record timer firings and timeouts. The [contention tests](internal/history/deadlines_test.go) use PostgreSQL's lock graph to prove that claims, heartbeats and completions actually waited across a deadline.
+
+[Replay](internal/workflow/commands.go) counts recorded outcomes. Zero or one `MaxAttempts` gives one schedule. A higher limit includes the first schedule and requires initial and maximum backoffs. Each retry waits using the same durable timer. The delay doubles up to the cap, with integer arithmetic that cannot overflow. Exhaustion returns the final `ActivityError` or `ActivityTimeoutError`. This opt-in policy retries every recorded failure. Use a single attempt for permanent business declines.
+
+In the [restart run](results/timer-recovery.txt), authorization schedules 4, 8 and 12 all identify the same call. Each lease uses its current sequence so a late reply for 4 cannot complete 12. The handler always sees 4 in `Task.ScheduledSeq`. A separate call with identical input gets its own identity. A timeout says nothing about whether an external service already committed an effect.
+
+The migration keeps existing leases and gives earlier schedules zero-valued options. Upgrade coordinators and workers together before using the new policy. Older workers lack the original sequence and timeout fields. Replay compares the full policy at the first schedule, even if it succeeded immediately. A change to a recorded delay or policy needs a new workflow version.
 
 ### Run and inspect a cluster
 
@@ -78,7 +118,7 @@ docker compose logs worker
 docker compose down
 ```
 
-The client command `run` combines `start` and `wait`. A client deadline ends the wait while the durable execution continues. `cmd/coordinator`, `cmd/worker` and `cmd/steprail` also build locally with `go build -o bin/ ./cmd/...`. Only the coordinator needs `DATABASE_URL`.
+Add `-after 5s` before `start` to select version 2 with a five-second delay. While waiting, `status` includes the deadline in UTC. The client command `run` combines `start` and `wait`. A client deadline ends the wait while the durable execution continues. `cmd/coordinator`, `cmd/worker` and `cmd/steprail` also build locally with `go build -o bin/ ./cmd/...`. Only the coordinator needs `DATABASE_URL`.
 
 The generated Go bindings are included. To regenerate with protoc and the Go plugins installed, run the following from the repository root.
 
@@ -95,12 +135,14 @@ The [Go state machine](internal/history/history.go) checks each append and valid
 | --- | --- | --- |
 | Empty | `WorkflowStarted` | Running |
 | Running | `ActivityScheduled` | Waiting |
-| Waiting | `ActivityCompleted` or `ActivityFailed` for the open schedule | Running |
+| Waiting | `ActivityCompleted`, `ActivityFailed` or `ActivityTimedOut` for the open schedule | Running |
+| Running | `TimerStarted` | Sleeping |
+| Sleeping | `TimerFired` for the open timer | Running |
 | Running | `WorkflowCompleted` | Completed |
 | Running | `WorkflowFailed` | Failed |
 | Completed or failed | None | Terminal |
 
-Only one activity can be outstanding. Its schedule sequence identifies it even if the same activity runs twice. A late result for the earlier call cannot complete the later call. An activity failure returns control to workflow code so it can choose to retry, compensate or fail.
+Only one activity or timer can be outstanding. Each outcome references the sequence of its schedule. A failure returns control to workflow code after any configured retries.
 
 ## Deterministic replay
 
@@ -155,6 +197,10 @@ go test ./internal/workflow -run '^$' -fuzz '^FuzzReplayPrefixes$' -fuzztime 20s
 
 ## Failure tests and limits
 
+The [timer test](scripts/test-timers.sh) submits two payments and kills PostgreSQL, the coordinator and the worker while both workflows sleep. It recreates all containers from the database volume and compares the saved deadlines before starting the coordinator. One timer is overdue. The other must fire at its original deadline. The test holds back the worker for two authorization timeouts, then kills the coordinator again during the second backoff. It checks both complete histories, the retry inputs and identities, and the empty task table.
+
+The script rejects any early firing. It allows one second of lateness while online and two seconds from the database clock reading just before starting the replacement coordinator for the overdue timer. The raw output also reports lateness from the original deadline, including downtime. These are local test tolerances. The [gRPC retry test](internal/coordinator/retry_test.go) separately runs a handler through its deadline, discards its late receipt, records a failure on the next attempt and succeeds on the third.
+
 The [cluster test](scripts/test-cluster.sh) submits one payment to a fresh Docker Compose project. With a one-second lease, it waits for both a running handler and a confirmed renewal, kills the first worker, and checks that the second worker acquires authorization at sequence 2 on attempt 2. It kills the coordinator during capture, waits for the lease to expire in PostgreSQL and starts the same coordinator container again. The survivor must reconnect and acquire sequence 4 on attempt 2. Both kills must exit with code 137. The final check compares the six events, schedule references, authorization token, receipt, client result and empty task table. The activities are simulated.
 
 [Coordinator tests](internal/coordinator/server_test.go) exercise the RPC protocol with PostgreSQL, including a failed payment and the recovery of an abandoned decision. A [two-worker test](internal/coordinator/parallel_test.go) blocks one activity until an unrelated workflow finishes on the other worker. [Worker tests](internal/worker/worker_test.go) use a virtual clock to check heartbeats, cancellation, lost replies and reconnection backoff. [Store tests](internal/history/tasks_test.go) cover live migration, concurrent claiming and stale attempts.
@@ -175,4 +221,4 @@ A history transaction cannot atomically include an HTTP request. When a payment 
 
 The [benchmarks](internal/history/benchmark_test.go) run serially against local PostgreSQL in Docker with the task trigger enabled. `BenchmarkInsert` compares the same insert with explicit transaction commands and with autocommit. `BenchmarkPaymentHistory` writes the four events from the atomic history example using `Start`, a one-event `Append` and a two-event `Append`. Neither benchmark runs an activity. Setup and final row count checks are outside the timed loop.
 
-Each line in the [recorded run](results/history-darwin-arm64.txt) reports the mean duration of 1,000 operations. Taking the middle of the five means gives 833,423 ns for the explicit transaction, 309,595 ns for autocommit and 2,320,474 ns for storing the four-event history. The isolated insert comparison measures the cost of extra client round trips on this machine. Network latency and disk sync times affect the result.
+Each line in the [recorded run](results/history-darwin-arm64.txt) reports the mean duration of 1,000 operations. Taking the middle of the five means gives 776,944 ns for the explicit transaction, 304,918 ns for autocommit and 2,165,917 ns for storing the four-event history. The isolated insert comparison measures the cost of extra client round trips on this machine. Network latency and disk sync times affect the result.

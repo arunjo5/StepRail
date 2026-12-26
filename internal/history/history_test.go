@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestTransitionMatrix(t *testing.T) {
@@ -13,13 +14,16 @@ func TestTransitionMatrix(t *testing.T) {
 		"": {WorkflowStarted: Running},
 		Running: {
 			ActivityScheduled: Waiting,
+			TimerStarted:      Sleeping,
 			WorkflowCompleted: Completed,
 			WorkflowFailed:    Failed,
 		},
 		Waiting: {
 			ActivityCompleted: Running,
 			ActivityFailed:    Running,
+			ActivityTimedOut:  Running,
 		},
+		Sleeping:  {TimerFired: Running},
 		Completed: {},
 		Failed:    {},
 	}
@@ -33,6 +37,9 @@ func TestTransitionMatrix(t *testing.T) {
 			{Kind: ActivityScheduled, Name: "post"},
 			{Kind: ActivityCompleted, ScheduledSeq: 2},
 			{Kind: ActivityFailed, ScheduledSeq: 2},
+			{Kind: ActivityTimedOut, ScheduledSeq: 2},
+			{Kind: TimerStarted, Delay: time.Second},
+			{Kind: TimerFired, ScheduledSeq: 2},
 			{Kind: WorkflowCompleted},
 			{Kind: WorkflowFailed},
 		} {
@@ -57,6 +64,17 @@ func TestMalformedEvents(t *testing.T) {
 		{Kind: WorkflowStarted, Name: "payment", Version: 0, Payload: data},
 		{Kind: ActivityScheduled, Name: "post\x00", Payload: data},
 		{Kind: ActivityScheduled, Name: "post", Version: 1, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", FirstScheduledSeq: 1, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", Delay: time.Second, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", Options: ActivityOptions{MaxAttempts: -1}, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", Options: ActivityOptions{Timeout: time.Microsecond}, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", Options: ActivityOptions{MaxAttempts: 1, MaxBackoff: time.Second}, Payload: data},
+		{Kind: ActivityScheduled, Name: "post", Options: ActivityOptions{MaxAttempts: 2, InitialBackoff: time.Minute, MaxBackoff: time.Second}, Payload: data},
+		{Kind: TimerStarted, Delay: time.Second, Payload: data},
+		{Kind: TimerStarted, Delay: time.Microsecond, Payload: json.RawMessage("null")},
+		{Kind: TimerFired, ScheduledSeq: 2, Payload: data},
+		{Kind: ActivityTimedOut, ScheduledSeq: 2, Payload: data},
+		{Kind: WorkflowCompleted, Payload: data, Options: ActivityOptions{Timeout: time.Second}},
 		{Kind: ActivityCompleted, ScheduledSeq: 0, Payload: data},
 		{Kind: ActivityFailed, ScheduledSeq: -1, Payload: data},
 		{Kind: WorkflowFailed, ScheduledSeq: 1, Payload: data},

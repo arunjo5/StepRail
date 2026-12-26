@@ -19,8 +19,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Task identifies the same effect across reassignments. Lease attempts belong
-// to the worker protocol and must never be part of an external idempotency key.
+// Task identifies the same effect across lease reassignments and policy retries.
+// ScheduledSeq is the first schedule of this call. Later schedules and lease
+// attempts stay private to the protocol so the handler can reuse its key.
 type Task struct {
 	WorkflowID   string
 	ScheduledSeq int64
@@ -58,6 +59,12 @@ func Run(ctx context.Context, client rpc.EngineClient, id string, handlers map[s
 		cancel()
 		if task := reply.GetTask(); err == nil && task != nil && ctx.Err() == nil {
 			err = execute(ctx, client, id, handlers[task.Name], task, sent)
+			// A schedule timeout is ordinary workflow progress. Backing off
+			// here can consume the next attempt's entire queue budget.
+			if errors.Is(err, context.DeadlineExceeded) && task.RemainingMicros > 0 &&
+				time.Since(sent).Microseconds() >= task.RemainingMicros {
+				err = nil
+			}
 			if err == nil {
 				delay = idleDelay
 				continue
@@ -86,51 +93,87 @@ func Run(ctx context.Context, client rpc.EngineClient, id string, handlers map[s
 func execute(ctx context.Context, client rpc.EngineClient, id string, fn Handler, job *rpc.Task, sent time.Time) error {
 	l := job.Lease
 	ttl := time.Duration(job.LeaseMillis) * time.Millisecond
+	budget := time.Duration(job.RemainingMicros) * time.Microsecond
+	first := job.FirstScheduledSeq
 	if fn == nil || l == nil || l.WorkerId != id || !history.ValidName(l.WorkflowId) || l.Seq < 2 || l.Attempt < 1 ||
+		(first != 0 && (first < 2 || first >= l.Seq)) ||
+		budget < 0 || budget.Microseconds() != job.RemainingMicros ||
 		ttl <= 0 || ttl.Milliseconds() != job.LeaseMillis || !utf8.Valid(job.Input) || !json.Valid(job.Input) {
 		return status.Error(codes.DataLoss, "invalid activity assignment")
 	}
-	// Count from request send time, so transport delays consume the lease
-	// budget instead of extending it. The coordinator fences every write.
-	if time.Since(sent) >= ttl {
-		return status.Error(codes.FailedPrecondition, "lease already expired")
+	if first == 0 {
+		first = l.Seq
+	}
+	// The database measured the remaining budget during Poll. Starting both
+	// clocks at request send consumes transport time conservatively. Renewals
+	// move only the lease deadline, never the handler's fixed deadline.
+	elapsed := time.Since(sent)
+	if elapsed >= ttl || (budget > 0 && elapsed >= budget) {
+		return status.Error(codes.FailedPrecondition, "assignment already expired")
+	}
+	var work context.Context
+	var cancel context.CancelFunc
+	if budget > 0 {
+		work, cancel = context.WithDeadline(ctx, sent.Add(budget))
+	} else {
+		work, cancel = context.WithCancel(ctx)
 	}
 	slog.Info("claimed activity", "workflow", l.WorkflowId, "seq", l.Seq, "worker", id, "attempt", l.Attempt, "name", job.Name)
-	task := Task{WorkflowID: l.WorkflowId, ScheduledSeq: l.Seq, Name: job.Name, Input: bytes.Clone(job.Input)}
-	work, cancel := context.WithCancel(ctx)
+	task := Task{WorkflowID: l.WorkflowId, ScheduledSeq: first, Name: job.Name, Input: bytes.Clone(job.Input)}
 	done := make(chan struct{})
 	var result *rpc.CompleteRequest
 	go func() {
 		defer close(done)
-		result = invoke(work, fn, task)
+		if checkDeadline(work) == nil {
+			result = invoke(work, fn, task)
+		}
 	}()
 	defer func() {
+		// A heartbeat can finish on the same tick as the schedule deadline,
+		// before the context timer runs. Preserve DeadlineExceeded for the
+		// handler instead of racing the timer with a manual cancellation.
+		if deadline, ok := work.Deadline(); ok && !time.Now().Before(deadline) {
+			<-work.Done()
+		}
 		cancel()
 		<-done // Stop the current handler before polling for another task.
 	}()
 
 	for {
-		call, stop := context.WithDeadline(ctx, sent.Add(ttl))
+		leaseEnd := sent.Add(ttl)
+		call, stop := context.WithDeadline(work, leaseEnd)
+		nextBeat := sent.Add(ttl / 3)
+		var beat <-chan time.Time
+		// If this lease already covers the remaining work, skip a heartbeat
+		// in the last polling interval. Its reply can race the database
+		// timeout, and a renewal cannot buy the handler any more time.
+		if d, ok := work.Deadline(); !ok || d.After(leaseEnd) || d.Sub(nextBeat) >= idleDelay {
+			beat = time.After(time.Until(nextBeat))
+		}
 		select {
 		case <-call.Done():
 			stop()
 			return call.Err()
 		case <-done:
 			defer stop()
+			if err := checkDeadline(call); err != nil {
+				return err
+			}
 			if result == nil {
 				return status.Error(codes.Internal, "activity did not produce a valid result")
-			}
-			if err := call.Err(); err != nil {
-				return err
 			}
 			result.Lease = l
 			_, err := client.Complete(call, result)
 			return err
-		case <-time.After(time.Until(sent.Add(ttl / 3))):
+		case <-beat:
+			if err := checkDeadline(call); err != nil {
+				stop()
+				return err
+			}
 			sent = time.Now()
 			_, err := client.Heartbeat(call, l)
 			if err == nil {
-				err = call.Err()
+				err = checkDeadline(call)
 			}
 			stop()
 			if err != nil {
@@ -138,6 +181,18 @@ func execute(ctx context.Context, client rpc.EngineClient, id string, fn Handler
 			}
 		}
 	}
+}
+
+// A handler can finish on the same clock tick as its timeout, before the
+// context timer has signaled every child. Do not report that as a failure.
+func checkDeadline(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // A panic or broken return contract is not a business decision. Leave the

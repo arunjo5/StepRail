@@ -66,6 +66,9 @@ func (s *Server) Describe(ctx context.Context, req *rpc.WorkflowID) (*rpc.Execut
 	}
 	out := &rpc.Execution{Status: string(h.Status), Seq: h.LastSeq()}
 	last := h.Events[len(h.Events)-1]
+	if d := max(last.Delay, last.Options.Timeout); d > 0 {
+		out.DeadlineUnixMicros = last.RecordedAt.Add(d).UnixMicro()
+	}
 	switch h.Status {
 	case history.Waiting:
 		out.Activity = last.Name
@@ -92,6 +95,7 @@ func (s *Server) Poll(ctx context.Context, req *rpc.PollRequest) (*rpc.PollRespo
 			WorkerId: task.WorkerID, Attempt: task.Attempt,
 		},
 		Name: task.Name, Input: task.Input, LeaseMillis: s.ttl.Milliseconds(),
+		FirstScheduledSeq: task.FirstScheduledSeq, RemainingMicros: task.RemainingMicros,
 	}}, nil
 }
 

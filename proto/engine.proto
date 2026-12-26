@@ -31,6 +31,7 @@ message Execution {
   int64 seq = 2;
   string activity = 3; // Set while waiting.
   bytes result = 4;   // Terminal JSON result or failure.
+  int64 deadline_unix_micros = 5; // Timer or activity deadline, zero if none.
 }
 
 message PollRequest {
@@ -47,10 +48,13 @@ message Task {
   string name = 2;
   bytes input = 3;
   int64 lease_millis = 4;
+  // A retry keeps the original effect identity but has its own lease sequence.
+  int64 first_scheduled_seq = 5; // Zero on the original schedule.
+  int64 remaining_micros = 6;    // Schedule timeout budget, zero if unlimited.
 }
 
-// Workflow ID and schedule sequence identify the logical activity.
-// Worker ID and attempt fence off old owners after a redelivery.
+// Sequence identifies a schedule. Worker ID and attempt fence off old
+// owners after a redelivery of that schedule.
 message Lease {
   string workflow_id = 1;
   int64 seq = 2;

@@ -13,6 +13,11 @@ import (
 // this loop. A failed replay keeps its lease until expiry so one broken
 // workflow cannot immediately monopolize the next claim.
 func (s *Server) Run(ctx context.Context) error {
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		s.runDeadlines(ctx)
+	}()
 	for ctx.Err() == nil {
 		task, err := s.store.ClaimDecision(ctx, s.id, s.ttl)
 		if err == nil && task != nil {
@@ -30,7 +35,31 @@ func (s *Server) Run(ctx context.Context) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	<-stopped
 	return nil
+}
+
+// Scan immediately after a restart and independently of replay. A slow
+// workflow cannot delay the recording of timeouts for other executions.
+// The ticker only requests a scan. PostgreSQL decides what is due.
+func (s *Server) runDeadlines(ctx context.Context) {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		n, err := s.store.FireDue(ctx)
+		if err != nil && ctx.Err() == nil {
+			slog.Error("deadline scan failed", "error", err)
+		}
+		if n > 0 {
+			s.notify()
+			continue // Drain any remaining batches before waiting.
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 func (s *Server) decide(ctx context.Context, task *history.Task) error {

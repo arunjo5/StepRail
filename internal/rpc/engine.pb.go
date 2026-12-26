@@ -170,13 +170,14 @@ func (x *WorkflowID) GetWorkflowId() string {
 }
 
 type Execution struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Status        string                 `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
-	Seq           int64                  `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
-	Activity      string                 `protobuf:"bytes,3,opt,name=activity,proto3" json:"activity,omitempty"` // Set while waiting.
-	Result        []byte                 `protobuf:"bytes,4,opt,name=result,proto3" json:"result,omitempty"`     // Terminal JSON result or failure.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Status             string                 `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	Seq                int64                  `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	Activity           string                 `protobuf:"bytes,3,opt,name=activity,proto3" json:"activity,omitempty"`                                                  // Set while waiting.
+	Result             []byte                 `protobuf:"bytes,4,opt,name=result,proto3" json:"result,omitempty"`                                                      // Terminal JSON result or failure.
+	DeadlineUnixMicros int64                  `protobuf:"varint,5,opt,name=deadline_unix_micros,json=deadlineUnixMicros,proto3" json:"deadline_unix_micros,omitempty"` // Timer or activity deadline, zero if none.
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Execution) Reset() {
@@ -235,6 +236,13 @@ func (x *Execution) GetResult() []byte {
 		return x.Result
 	}
 	return nil
+}
+
+func (x *Execution) GetDeadlineUnixMicros() int64 {
+	if x != nil {
+		return x.DeadlineUnixMicros
+	}
+	return 0
 }
 
 type PollRequest struct {
@@ -334,13 +342,16 @@ func (x *PollResponse) GetTask() *Task {
 }
 
 type Task struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Lease         *Lease                 `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Input         []byte                 `protobuf:"bytes,3,opt,name=input,proto3" json:"input,omitempty"`
-	LeaseMillis   int64                  `protobuf:"varint,4,opt,name=lease_millis,json=leaseMillis,proto3" json:"lease_millis,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Lease       *Lease                 `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
+	Name        string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Input       []byte                 `protobuf:"bytes,3,opt,name=input,proto3" json:"input,omitempty"`
+	LeaseMillis int64                  `protobuf:"varint,4,opt,name=lease_millis,json=leaseMillis,proto3" json:"lease_millis,omitempty"`
+	// A retry keeps the original effect identity but has its own lease sequence.
+	FirstScheduledSeq int64 `protobuf:"varint,5,opt,name=first_scheduled_seq,json=firstScheduledSeq,proto3" json:"first_scheduled_seq,omitempty"` // Zero on the original schedule.
+	RemainingMicros   int64 `protobuf:"varint,6,opt,name=remaining_micros,json=remainingMicros,proto3" json:"remaining_micros,omitempty"`         // Schedule timeout budget, zero if unlimited.
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Task) Reset() {
@@ -401,8 +412,22 @@ func (x *Task) GetLeaseMillis() int64 {
 	return 0
 }
 
-// Workflow ID and schedule sequence identify the logical activity.
-// Worker ID and attempt fence off old owners after a redelivery.
+func (x *Task) GetFirstScheduledSeq() int64 {
+	if x != nil {
+		return x.FirstScheduledSeq
+	}
+	return 0
+}
+
+func (x *Task) GetRemainingMicros() int64 {
+	if x != nil {
+		return x.RemainingMicros
+	}
+	return 0
+}
+
+// Sequence identifies a schedule. Worker ID and attempt fence off old
+// owners after a redelivery of that schedule.
 type Lease struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	WorkflowId    string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
@@ -546,22 +571,25 @@ const file_proto_engine_proto_rawDesc = "" +
 	"\n" +
 	"WorkflowID\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
-	"workflowId\"i\n" +
+	"workflowId\"\x9b\x01\n" +
 	"\tExecution\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x1a\n" +
 	"\bactivity\x18\x03 \x01(\tR\bactivity\x12\x16\n" +
-	"\x06result\x18\x04 \x01(\fR\x06result\"@\n" +
+	"\x06result\x18\x04 \x01(\fR\x06result\x120\n" +
+	"\x14deadline_unix_micros\x18\x05 \x01(\x03R\x12deadlineUnixMicros\"@\n" +
 	"\vPollRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\x14\n" +
 	"\x05names\x18\x02 \x03(\tR\x05names\"5\n" +
 	"\fPollResponse\x12%\n" +
-	"\x04task\x18\x01 \x01(\v2\x11.steprail.v1.TaskR\x04task\"}\n" +
+	"\x04task\x18\x01 \x01(\v2\x11.steprail.v1.TaskR\x04task\"\xd8\x01\n" +
 	"\x04Task\x12(\n" +
 	"\x05lease\x18\x01 \x01(\v2\x12.steprail.v1.LeaseR\x05lease\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
 	"\x05input\x18\x03 \x01(\fR\x05input\x12!\n" +
-	"\flease_millis\x18\x04 \x01(\x03R\vleaseMillis\"q\n" +
+	"\flease_millis\x18\x04 \x01(\x03R\vleaseMillis\x12.\n" +
+	"\x13first_scheduled_seq\x18\x05 \x01(\x03R\x11firstScheduledSeq\x12)\n" +
+	"\x10remaining_micros\x18\x06 \x01(\x03R\x0fremainingMicros\"q\n" +
 	"\x05Lease\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12\x10\n" +

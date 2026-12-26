@@ -56,6 +56,9 @@ func run(ctx context.Context, addr string, ttl time.Duration) error {
 	if err := workflow.Register(&registry, "payment", 1, payment.Workflow); err != nil {
 		return err
 	}
+	if err := workflow.Register(&registry, "payment", 2, payment.Scheduled); err != nil {
+		return err
+	}
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
