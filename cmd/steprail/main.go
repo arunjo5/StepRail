@@ -1,4 +1,4 @@
-// Command steprail submits and inspects the example payment workflow.
+// Command steprail submits and inspects payments and purchases.
 package main
 
 import (
@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"time"
 
 	"execengine/examples/payment"
+	"execengine/internal/ledger"
 	"execengine/internal/rpc"
 
 	"google.golang.org/grpc"
@@ -24,14 +24,34 @@ func main() {
 	id := flag.String("id", "", "unique payment workflow ID")
 	cents := flag.Int64("cents", 2500, "payment amount in cents")
 	after := flag.Duration("after", 0, "schedule a delayed payment with retries (e.g. 10s)")
+	from := flag.String("from", "", "LedgerCore debit account UUID")
+	to := flag.String("to", "", "LedgerCore credit account UUID")
+	soldOut := flag.Bool("sold-out", false, "simulate a fulfillment refusal after payment")
 	timeout := flag.Duration("timeout", 30*time.Second, "total RPC deadline")
 	flag.Parse()
 	log.SetFlags(0)
 	if flag.NArg() != 1 || (*id == "" && flag.Arg(0) != "health") {
-		log.Fatal("usage: steprail -id ID [-cents N] [-after D] run|start|status|wait")
+		log.Fatal("usage: steprail -id ID [-cents N] [-after D | -from UUID -to UUID [-sold-out]] run|start|status|wait")
 	}
 	if *after < 0 || *after%time.Millisecond != 0 {
 		log.Fatal("delay must be a nonnegative whole number of milliseconds")
+	}
+	order := payment.Order{Transfer: ledger.Transfer{From: *from, To: *to, Cents: *cents}, SoldOut: *soldOut}
+	// Explicit but empty flags (e.g. an unset shell variable) must never
+	// silently select a simulated payment.
+	purchase := *soldOut
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "from" || f.Name == "to" {
+			purchase = true
+		}
+	})
+	if purchase {
+		if *after != 0 {
+			log.Fatal("-after is only available for simulated payments")
+		}
+		if err := order.Validate(); err != nil {
+			log.Fatal(err)
+		}
 	}
 	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -40,12 +60,12 @@ func main() {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	if err := run(ctx, conn, flag.Arg(0), *id, *cents, *after); err != nil {
+	if err := run(ctx, conn, flag.Arg(0), *id, order, *after); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents int64, after time.Duration) error {
+func run(ctx context.Context, conn *grpc.ClientConn, command, id string, order payment.Order, after time.Duration) error {
 	client := rpc.NewEngineClient(conn)
 	switch command {
 	case "health":
@@ -58,17 +78,20 @@ func run(ctx context.Context, conn *grpc.ClientConn, command, id string, cents i
 		}
 		return nil
 	case "start", "run":
-		req := &rpc.StartRequest{
-			WorkflowId: id, Name: "payment", Version: 1, Input: []byte(strconv.FormatInt(cents, 10)),
+		req := &rpc.StartRequest{WorkflowId: id, Name: "payment", Version: 1}
+		var input any = order.Cents
+		switch {
+		case order.From != "":
+			req.Name, input = "purchase", order
+		case after > 0:
+			req.Version, input = 2, payment.ScheduledInput{Cents: order.Cents, After: after}
 		}
-		if after > 0 {
-			input, err := json.Marshal(payment.ScheduledInput{Cents: cents, After: after})
-			if err != nil {
-				return err
-			}
-			req.Version, req.Input = 2, input
+		var err error
+		req.Input, err = json.Marshal(input)
+		if err != nil {
+			return err
 		}
-		_, err := client.Start(ctx, req, grpc.WaitForReady(true))
+		_, err = client.Start(ctx, req, grpc.WaitForReady(true))
 		if err != nil {
 			return err
 		}

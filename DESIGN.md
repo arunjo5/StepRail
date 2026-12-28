@@ -1,5 +1,58 @@
 # Durable execution and replay
 
+## Payment saga against LedgerCore
+
+Consider a payment that committed just before the worker died. StepRail still has only an `ActivityScheduled` record. From this history alone the replacement cannot distinguish a lost response from a request that never reached the ledger. Checking the balance is also inconclusive because unrelated purchases may affect it. The replacement sends the same request again.
+
+The [purchase workflow](examples/payment/saga.go) performs one USD transfer, asks a simulated fulfillment activity to accept or refuse the order, then returns a paid receipt or compensates. Only a confirmed posting followed by a recorded `sold_out` decision authorizes compensation. The refusal is stable across redelivery. A real fulfillment provider would need its own idempotent operation and a way to resolve uncertain responses.
+
+Compensation is a separate transaction. The first posting remains visible. A compensated receipt names both the posting and the opposite transaction. If the ledger rejects the reversal, the workflow fails with the original transaction ID and identifies the outstanding compensation. An unresolved fulfillment error also reports the transaction for investigation. Neither case reports a refund.
+
+### What prevents a duplicate posting
+
+The [HTTP adapter](internal/ledger/client.go) uses a key of the form `steprail:v1:<SHA-256 of workflow ID>:<post or reverse>:<generation>`. The workflow ID identifies one purchase for its lifetime. This saga has exactly one logical posting and at most one reversal. A saga with several separate charges would need a stable identifier for each.
+
+The first generation is zero. A delivery attempt, worker, new schedule or timeout never changes the key. The schedule stores the original JSON bytes and the transfer fields. Replay compares both and the worker checks that it can still reproduce those bytes before sending. An amount change under the same workflow ID is rejected at start. LedgerCore separately checks the raw body for a posting and the original transaction ID for a reversal.
+
+| Observation | Workflow decision |
+| --- | --- |
+| HTTP 201 with the matching committed transaction and both signed entries | Accept the ID, including a cached reply |
+| Lost reply, timeout, HTTP 5xx, invalid receipt or `in_progress` | Use a durable timer and try the identical key and bytes |
+| HTTP 409 with `prior_attempt_failed` | Record that result, then schedule the next generation |
+| Direct rejection such as overdraft or unknown account | Stop and report the rejection |
+| Key conflict | Stop for reconciliation without issuing a replacement key |
+
+[LedgerCore's write path](https://github.com/arunjo5/LedgerCore/blob/63c6a60e5bb36d142704b1ee3351b3793d8eab71/internal/ledger/transactions.go) first reserves a unique key with a pending intent. It commits both entries and the cached response in one transaction. [Database triggers](https://github.com/arunjo5/LedgerCore/blob/63c6a60e5bb36d142704b1ee3351b3793d8eab71/migrations/0002_invariants.sql) make failed and committed states terminal. On startup the single server [fails abandoned intents](https://github.com/arunjo5/LedgerCore/blob/63c6a60e5bb36d142704b1ee3351b3793d8eab71/internal/ledger/reconcile.go).
+
+That gives the safety argument. Within one generation the unique key permits one commit. A successor is allowed only when its predecessor can never commit. A late worker can only resubmit its own generation. It cannot increment the counter because only replay of a recorded outcome can do that. Together these rules allow at most one committed posting and at most one committed reversal per purchase.
+
+Progress needs a reachable ledger, retained keys, surviving storage and a valid transfer. There is no atomic commit across the two databases. Each ledger observation has a 12-second schedule timeout and a six-second HTTP budget. Uncertain results stay open with backoff from 250 ms to five seconds. An extended outage grows history.
+
+The test creates fresh accounts without overdraft protection so the debit account can start at zero. A failed intent identifies no cause, so a lost decline followed by `prior_attempt_failed` can cause a fresh evaluation. A product requiring permanent declines would also need durable decline reasons.
+
+### Crash boundaries
+
+The [Compose overlay](compose.ledger.yaml) builds a pinned, unmodified LedgerCore. Losing an HTTP caller can cancel its server-side database context after intent creation and prevent failure cleanup. A pending row can then survive until ledger startup recovery. The local proxy buffers the request and keeps the upstream call alive across client disconnects. It performs no retries. It shares a container with LedgerCore, so losing that container runs startup recovery when it restarts. A stranded intent in an independently operated ledger still needs ledger-side recovery. StepRail never infers failure from elapsed time.
+
+The [proof script](scripts/test-payment.sh) checks each SIGKILL exit code. A [test proxy](cmd/ledgercheck/gate.go) withholds the entire 201 response until the worker dies. The replacement must report a cached response with the identical transaction ID. To hit the earlier intent window, the harness temporarily holds a SHARE lock on the isolated ledger's entries table. It verifies the blocking relationship and the pending ID before killing a process. The lock injects a delay without changing any ledger data.
+
+The [independent verifier](cmd/ledgercheck/main.go) reads the workflow receipt via gRPC. It checks the ledger through HTTP, including the exact accounts, amounts, reversal link, global counts, both balances and all reconciliation checks. Each case also resubmits the same workflow and rejects a one-cent change. The [recorded run](results/payment-recovery.txt) covers five targeted cases. It does not exhaust every history boundary.
+
+### Run a purchase manually
+
+Use a recent Docker Compose with BuildKit. The first build fetches the pinned public LedgerCore source. The example uses a separate project with a local, unauthenticated endpoint.
+
+```sh
+demo_cluster() { docker compose -p steprail-demo -f compose.yaml -f compose.ledger.yaml "$@"; }
+demo_cluster up --build -d --wait --scale worker=2
+read -r from to <<<"$(demo_cluster exec -T coordinator /ledgercheck setup)"
+demo_cluster exec -T coordinator /steprail -id order-1 -from "$from" -to "$to" -cents 2500 run
+demo_cluster exec -T coordinator /steprail -id order-2 -from "$from" -to "$to" -cents 2500 -sold-out run
+demo_cluster down
+```
+
+These commands use Bash or zsh. Compose preserves both volumes. Use new IDs for new orders. The base Compose file alone runs the simulated payment examples below.
+
 ## Atomic history writes
 
 Consider a workflow waiting for a payment activity. Its first two records are durable. In the [storage crash test](internal/history/crash_test.go), a local writer appends the last two in one transaction.
@@ -65,7 +118,7 @@ The [decision loop](internal/coordinator/decisions.go) scans at startup, drains 
 
 For example, a worker can lose the lease for event 2 on attempt 1, then reclaim event 2 with the same worker ID on attempt 2. The old request has the correct history position and owner. The attempt number still rejects it. This is why checking the last history sequence alone is insufficient for distributed execution. The coordinator commits through `Finish`. The simpler `Append` and `Registry.Advance` interfaces are for trusted local use outside a running cluster.
 
-The effect identity is the pair of workflow ID and **first schedule sequence**. A retry can have a new schedule, and a worker can change during delivery. Neither change should create a new external idempotency key. Leasing limits whose result is accepted. A remote service still needs its own idempotency guarantee to prevent duplicate effects.
+For the built-in activity retry policy, a handler sees the workflow ID and **first schedule sequence**. The purchase saga uses its own explicit identity across separate calls to the ledger. A retry can have a new schedule, and a worker can change during delivery. Neither change should create a new external idempotency key. Leasing limits whose result is accepted. A remote service still needs its own idempotency guarantee to prevent duplicate effects.
 
 ## Durable timers and retries
 
@@ -210,8 +263,6 @@ The [writer tests](internal/history/crash_test.go) use a test-only pgx tracer to
 The [contention test](internal/history/contention_test.go) pauses a writer halfway through recording success. Another writer tries to record failure at the same position. The test waits until `pg_blocking_pids` confirms the second writer is blocked, then checks that an independent reader still sees only the original history. After killing the first writer, it requires the second writer's full batch and verifies every event. This catches accidental partial commits and stalled recovery.
 
 The [runner](scripts/test-history.sh) separately kills PostgreSQL, checks the exit code and restarts it with the same volume. A fresh reader loads the history without running migrations or writing events. The test compares the serialized histories before and after the crash. This assumes durable PostgreSQL settings and surviving storage.
-
-A history transaction cannot atomically include an HTTP request. When a payment commits externally and the worker dies before recording the result, a replacement may run the activity again. The eventual LedgerCore integration must reuse the payment's idempotency key and request body across that uncertainty. The current proof covers durable history and reuse of recorded results. An activity that succeeded externally but has no durable outcome can still run again.
 
 ## Measuring the write path
 

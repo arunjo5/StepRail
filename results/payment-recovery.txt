@@ -1,0 +1,24 @@
+Starting StepRail and LedgerCore with independent PostgreSQL volumes
+accepted "lost-post"
+SIGKILL worker after post committed ca3b8ae7-4951-4ce1-b9e1-d4b53fb38b2d, before the response reached it
+2026/12/26 00:45:48 INFO ledger committed workflow=lost-post operation=post generation=0 transaction=ca3b8ae7-4951-4ce1-b9e1-d4b53fb38b2d replayed=true
+PASS: lost-post paid transaction=ca3b8ae7-4951-4ce1-b9e1-d4b53fb38b2d reversal="" USD-cents=(-2500,2500) committed=1 failed=0 pending=0 checks=4
+accepted "lost-reversal"
+SIGKILL worker after reverse committed 58e15819-b8ef-4ea5-a55b-04c4e4e388a5, before the response reached it
+2026/12/26 00:45:50 INFO ledger committed workflow=lost-reversal operation=reverse generation=0 transaction=58e15819-b8ef-4ea5-a55b-04c4e4e388a5 replayed=true
+PASS: lost-reversal compensated transaction=4cf3b058-67ec-4e04-afbd-b367fe3de429 reversal="58e15819-b8ef-4ea5-a55b-04c4e4e388a5" USD-cents=(0,0) committed=3 failed=0 pending=0 checks=4
+accepted "pending-post"
+SIGKILL LedgerCore after post intent aac765af-56fb-4943-a540-0aa668045d8c, before entries commit
+PASS: recorded prior_attempt_failed before replacing the post key
+PASS: pending-post paid transaction=51c702e3-29c6-4479-a123-850cd0c65eda reversal="" USD-cents=(-2500,2500) committed=4 failed=1 pending=0 checks=4
+accepted "pending-reversal"
+SIGKILL worker after post committed 0437b367-92db-499d-9462-d8c9ac6771fa, before the response reached it
+SIGKILL LedgerCore after reverse intent 6dea6f9c-f009-4a01-80da-77c3ae918f0f, before entries commit
+2026/12/26 00:45:54 INFO ledger committed workflow=pending-reversal operation=post generation=0 transaction=0437b367-92db-499d-9462-d8c9ac6771fa replayed=true
+PASS: recorded prior_attempt_failed before replacing the reverse key
+PASS: pending-reversal compensated transaction=0437b367-92db-499d-9462-d8c9ac6771fa reversal="2701deba-aa74-4115-b2d9-f6e3cb1d571b" USD-cents=(0,0) committed=6 failed=2 pending=0 checks=4
+accepted "pending-worker"
+SIGKILL worker while 29ebeeca-3587-4ea7-bff7-7be3c4c8bcb9 is pending. Keeping LedgerCore online
+2026/12/26 00:46:02 INFO ledger committed workflow=pending-worker operation=post generation=0 transaction=29ebeeca-3587-4ea7-bff7-7be3c4c8bcb9 replayed=true
+PASS: pending-worker paid transaction=29ebeeca-3587-4ea7-bff7-7be3c4c8bcb9 reversal="" USD-cents=(-2500,2500) committed=7 failed=2 pending=0 checks=4
+PASS: five purchases, six verified SIGKILLs, five postings, two reversals, no pending work

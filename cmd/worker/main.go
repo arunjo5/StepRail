@@ -1,4 +1,4 @@
-// Command worker executes the simulated payment activities over gRPC.
+// Command worker executes payment activities received over gRPC.
 package main
 
 import (
@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"execengine/examples/payment"
+	"execengine/internal/ledger"
 	"execengine/internal/rpc"
 	"execengine/internal/worker"
 
@@ -25,6 +27,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:7233", "coordinator address")
 	id := flag.String("id", "worker-"+rand.Text()[:10], "worker identity")
 	delay := flag.Duration("delay", 0, "simulated activity latency")
+	ledgerURL := flag.String("ledger", os.Getenv("LEDGER_URL"), "LedgerCore API base URL including /api/v1")
 	flag.Parse()
 	if *delay < 0 {
 		log.Fatal("delay cannot be negative")
@@ -39,6 +42,15 @@ func main() {
 	handlers := map[string]worker.Handler{
 		"authorize": simulate(*delay, authorize),
 		"capture":   simulate(*delay, capture),
+	}
+	if *ledgerURL != "" {
+		client, err := ledger.New(*ledgerURL)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for name, fn := range payment.Handlers(client) {
+			handlers[name] = fn
+		}
 	}
 	if err := worker.Run(ctx, rpc.NewEngineClient(conn), *id, handlers); err != nil {
 		log.Fatal(err)
