@@ -34,6 +34,22 @@ func (l lane) kill(ctx context.Context, victim *process, t trial) (marker, error
 			return m, fmt.Errorf("expected an open transaction, got %q", state)
 		}
 	}
+	if t.probeLease {
+		// The victim is paused. Reject samples where the payment was
+		// already eligible for redelivery or this wasn't the first attempt.
+		var us int64
+		err := l.db.QueryRow(ctx, `
+			SELECT (extract(epoch FROM available_at-clock_timestamp())*1000000)::bigint
+			FROM workflow_tasks WHERE workflow_id=$1 AND seq=2 AND attempt=1 AND name='ledger.post'`, t.ID).Scan(&us)
+		if err != nil {
+			return m, fmt.Errorf("probe active post lease: %w", err)
+		}
+		if us <= 0 {
+			return m, errors.New("post lease expired before injection")
+		}
+		m.remaining = time.Duration(us) * time.Microsecond
+	}
+	m.killedAt = time.Now()
 	if err := victim.stop(syscall.SIGKILL); err != nil {
 		return m, err
 	}
@@ -112,8 +128,9 @@ func (l lane) checkTask(ctx context.Context, h history.History, leased, victim b
 }
 
 type observation struct {
-	prefix         int
-	post, reversal string
+	recovery, remaining time.Duration
+	prefix              int
+	post, reversal      string
 }
 
 // An outcome at 3 or 7 implies the ledger has committed, even before

@@ -27,6 +27,7 @@ import (
 )
 
 type role struct {
+	Lease   time.Duration
 	Schema  string
 	Address string // Workers dial this address. Coordinators inherit a listener.
 	Target  *cut
@@ -76,7 +77,7 @@ func child(ctx context.Context) error {
 	if err := workflow.Register(&registry, "purchase", 1, payment.Saga); err != nil {
 		return err
 	}
-	engine := coordinator.New(history.New(pool), &registry, 100*time.Millisecond)
+	engine := coordinator.New(history.New(pool), &registry, r.Lease)
 	server := grpc.NewServer()
 	rpc.RegisterEngineServer(server, engine)
 	runCtx, cancel := context.WithCancel(ctx)

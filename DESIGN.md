@@ -1,5 +1,7 @@
 # Durable execution and replay
 
+[Payment safety](#what-prevents-a-duplicate-posting) · [Crash tests](#killing-a-process-at-every-purchase-event) · [Parallel decisions](#parallel-decisions) · [Replay](#deterministic-replay) · [Versioning](#determinism-and-deployments) · [Benchmarks](#payment-benchmarks)
+
 ## Payment saga against LedgerCore
 
 Consider a payment that committed just before the worker died. StepRail still has only an `ActivityScheduled` record. From this history alone the replacement cannot distinguish a lost response from a request that never reached the ledger. Checking the balance is also inconclusive because unrelated purchases may affect it. The replacement sends the same request again.
@@ -139,13 +141,21 @@ Publishing a task after committing its schedule leaves a crash window. Publishin
 | Timer started | Wait until a fixed deadline | Coordinator deadline scan |
 | Workflow completed or failed | No row | Nobody |
 
-The one-row-per-workflow design relies on sequential execution. The row points to the input in history. Only the current owner, deadline and attempt change during delivery. A migration backfills the last event for each existing execution once, including any pending schedule. Later startups preserve live claims. Replaying a workflow requires only the event stream.
+The one-row-per-workflow design relies on sequential execution. The row points to the input in history. Delivery changes the owner, lease expiry and attempt. The activity deadline stays fixed. A migration backfills the last event for each existing execution once, including any pending schedule. Later startups preserve live claims. Replaying a workflow requires only the event stream.
 
 The [decision loop](internal/coordinator/decisions.go) scans at startup, drains runnable work and checks again after idle periods. A local wake-up after a start or completion reduces latency. A lost notification costs at most the next polling interval when idle. Replay runs without holding a database transaction. A replay error leaves history intact and the decision becomes eligible again when its lease expires. Workflow code must be trusted and terminate or suspend so a blocked function cannot stall the decision loop.
 
+### Parallel decisions
+
+A paid purchase requires three replays. The coordinator schedules the posting, schedules fulfillment after the receipt arrives, then finishes the workflow. One decision loop waits for a claim, history read and durable write before taking the next task. Adding activity workers cannot overlap those waits.
+
+The coordinator defaults to one loop. Set `STEPRAIL_DECISIONS=8` in Compose or pass `-decisions 8` to the executable to let independent workflows make progress concurrently. The limit is 64 loops per process. Each loop claims one task when free. All loops share the connection pool, registry and one deadline scanner. A slow replay occupies one slot, as the [concurrency test](internal/coordinator/decisions_test.go) demonstrates. More loops also increase database contention.
+
+Within one workflow, the task row still identifies a single decision or activity. A paused decision may resume after another loop reclaims its lease. Both loops share a coordinator ID. The attempt number distinguishes them and prevents the stale one from appending.
+
 ### Leases and stale results
 
-1. A [claim](internal/history/tasks.go) chooses ready work ordered by availability and workflow ID. `FOR UPDATE SKIP LOCKED` lets another poller take unrelated work. One statement sets the owner, increments the attempt and moves `available_at` to the deadline. No row lock is held while the activity runs.
+1. A [claim](internal/history/tasks.go) chooses ready work ordered by availability and workflow ID. `FOR UPDATE SKIP LOCKED` lets another poller take unrelated work. One statement sets the owner, increments the attempt and moves `available_at` to the lease expiry. An earlier activity deadline takes precedence. No row lock is held while the activity runs.
 2. PostgreSQL's clock determines eligibility and expiration. The default lease is three seconds. The coordinator renews long decisions and a [worker](internal/worker/worker.go) sends a heartbeat after one third of each lease. The worker budgets time from when it sent the request, so network latency consumes part of its budget. An uncertain renewal cancels the handler. Handlers must honor their context.
 3. A heartbeat or completion must match the workflow ID, sequence, worker ID and attempt. The store locks that row before testing the deadline. A late result cannot win by arriving before expiry and waiting on a lock until after it. `Finish` holds the lock through the history insert and task update. Expired attempts and already consumed completions return gRPC `FailedPrecondition`.
 4. If the response to a completion is lost, the worker polls again. A committed result has already advanced the workflow. An uncommitted result leaves the schedule available for redelivery after expiration. A returned handler error is a recorded business failure. A panic, malformed output or transport error leaves the outcome uncertain.
@@ -276,6 +286,8 @@ Commands use exact JSON bytes from Go's JSON encoder. Keep field order, tags, cu
 
 The [registry](internal/workflow/registry.go) rejects duplicate name/version pairs. Register incompatible changes under a new version and keep old implementations available while their executions are live. Existing workflows never fall through to the latest code. For a compatibility check, load saved histories and call `Replay` with the candidate implementation registered under the recorded version in a separate registry. This check does not append its proposals.
 
+Activity compatibility is separate. A worker advertises activity names, and a schedule can outlive a deployment. For an incompatible activity change, give the new handler a new name and keep the previous handler available until old workflows drain. An outstanding payment must retain its original request bytes and effect key across redelivery.
+
 The [prefix test](internal/workflow/prefix_test.go) constructs valid histories independently, then checks the next command and immutability at every stopping point. Its seeds include all success and failure combinations for four calls. To explore longer sequences, run the Go fuzzer.
 
 ```sh
@@ -297,6 +309,53 @@ The [writer tests](internal/history/crash_test.go) use a test-only pgx tracer to
 The [contention test](internal/history/contention_test.go) pauses a writer halfway through recording success. Another writer tries to record failure at the same position. The test waits until `pg_blocking_pids` confirms the second writer is blocked, then checks that an independent reader still sees only the original history. After killing the first writer, it requires the second writer's full batch and verifies every event. This catches accidental partial commits and stalled recovery.
 
 The [runner](scripts/test-history.sh) separately kills PostgreSQL, checks the exit code and restarts it with the same volume. A fresh reader loads the history without running migrations or writing events. The test compares the serialized histories before and after the crash. This assumes durable PostgreSQL settings and surviving storage.
+
+## Payment benchmarks
+
+```sh
+./scripts/benchmark.sh                # Full report on stdout
+./scripts/benchmark.sh throughput     # Compare one and eight decision loops
+./scripts/benchmark.sh recovery       # Kill one process per purchase
+./scripts/benchmark.sh smoke          # Small functional check without performance summaries
+```
+
+The [script](scripts/benchmark.sh) needs Docker Compose and BuildKit. It creates isolated volumes for each throughput configuration and another pair for recovery. The [raw report](results/benchmark-darwin-arm64.txt) includes hardware, software versions, the LedgerCore revision and PostgreSQL durability settings. Both databases must have `fsync`, `synchronous_commit` and `full_page_writes` on. Use the results only if the command exits successfully and every configuration reports `PASS`.
+
+### Completed purchases per second
+
+The [load generator](cmd/faultcheck/throughput.go) calls one coordinator over gRPC. Eight worker processes share the activity queue. Each order transfers 1,250 USD cents between two fresh accounts and completes simulated fulfillment. Each successful purchase produces six events, including both activity outcomes. The ledger, both databases, coordinator, workers and load generator share the same host.
+
+The script tests one loop, then eight, then repeats the comparison in reverse order. Each of the four runs starts with fresh volumes and 200 warmup purchases followed by five batches of 3,000. History accumulates across batches within each run. Up to 32 clients share a connection, each starting another workflow only after seeing its previous terminal receipt. The monotonic clock starts before the first submission and stops after the last receipt. This includes filling and draining the batch, plus `Describe` calls that read the whole history and wait 15 ms between incomplete replies. Each rate is 3,000 divided by the full batch duration in seconds. The script prints each run’s five rates and their median.
+
+Creating accounts and independently checking results happen outside the clock. Each batch must pass replay, exact receipt, ledger entry, balance, history count and empty task checks. The final ledger audit includes warmup. An RPC error, a 30-second purchase timeout or any discrepancy fails the run. These are local closed-loop measurements with independent accounts. Hot accounts, longer workflows, remote services and unbounded arrivals would change the workload.
+
+| Run order on Apple M5 Pro | Decision loops | Median purchases/s | Min–max |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 239.21 | 216.52–247.04 |
+| 2 | 8 | 493.31 | 363.38–710.99 |
+| 3 | 8 | 561.87 | 465.77–779.05 |
+| 4 | 1 | 239.09 | 223.60–248.82 |
+
+To reproduce the combined median, group the `round=` lines by decision count. Sort each set of ten rates and average positions five and six. For one loop, the middle rates are 239.09 and 239.21. For eight loops, they are 552.55 and 561.87. The medians are **239.15** and **557.21** completed purchases/s, a **2.33×** ratio. All four runs passed the audit, covering 60,800 purchases including warmup. The eight-loop rates varied more widely. This comparison cannot establish peak capacity or the best loop count for another workload.
+
+### Time from SIGKILL to receipt
+
+The [recovery benchmark](cmd/faultcheck/recovery.go) isolates one paid purchase per coordinator and worker pair. Twelve pairs run concurrently against separate StepRail schemas and shared databases. Each case uses 300 fresh purchases. The processes run the engine and worker packages over loopback gRPC in one container. Each coordinator uses one decision loop and one database connection so the selected event cannot be overtaken. There is no background queue in that schema.
+
+Every kill follows a real ledger commit. For the worker case the handler has returned but the completion RPC has yet to run. For the coordinator cases PostgreSQL is either about to commit the activity outcome at event 3 or has acknowledged that commit. The latter leaves a new decision ready for replay. The former leaves the posting task leased to its existing owner.
+
+The supervisor starts its monotonic clock immediately before sending `SIGKILL` and stops at the first terminal gRPC receipt. This includes process exit, checking the surviving history and external effect, launching a fresh process, reconnecting, any lease wait, remaining workflow execution and observation delay. Worker polling waits 50 ms after an empty claim. The client waits 15 ms between incomplete replies. A replacement coordinator inherits the listening socket. A replacement worker connects to the surviving coordinator. Prefix and ledger checks can overlap the remaining lease wait. When no lease is pending, those checks add directly to the measured time. This measures application recovery with the databases online. It excludes container creation, outage detection and infrastructure replacement.
+
+For cuts with a live lease, the observer queries PostgreSQL for time remaining just before the kill. This separate measurement uses the database clock. The signal and the query cannot be atomic. An expired or previously reassigned posting at that check fails the trial. The 20-second trial deadline includes setup and verification. Each raw row lists microseconds in trial order. Percentiles use the nearest rank, so p95 is the 285th smallest of 300 samples. The benchmark stops on any missed signal, timeout or failed correctness check.
+
+| Kill point | Lease | Median lease remaining | Median recovery | p95 recovery | p99 recovery |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Worker after posting, before completion RPC | 100 ms | 97.656 ms | 172.740 ms | 177.380 ms | 178.724 ms |
+| Worker at the same point | 3 s | 2,995.784 ms | 3,084.475 ms | 3,104.078 ms | 3,110.412 ms |
+| Coordinator before committing event 3 | 3 s | 2,994.418 ms | 3,083.658 ms | 3,102.001 ms | 3,109.646 ms |
+| Coordinator after committing event 3 | 3 s | No active lease | 57.121 ms | 70.871 ms | 72.813 ms |
+
+The receipt changes what recovery can do. After event 3 commits, replay can schedule fulfillment immediately. Without that event, another worker must wait until the old claim expires and then recover the same posting from LedgerCore. A shorter lease speeds that path at the cost of more frequent heartbeats and a greater chance of redelivery during a pause. The three-second default remains unchanged.
 
 ## Measuring the write path
 

@@ -27,15 +27,19 @@ import (
 func main() {
 	addr := flag.String("listen", "127.0.0.1:7233", "gRPC listen address")
 	lease := flag.Duration("lease", 3*time.Second, "duration of a task claim")
+	decisions := flag.Int("decisions", 1, "concurrent workflow decisions (1-64)")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *addr, *lease); err != nil {
+	if err := run(ctx, *addr, *lease, *decisions); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, addr string, ttl time.Duration) error {
+func run(ctx context.Context, addr string, ttl time.Duration, decisions int) error {
+	if err := coordinator.ValidateDecisionConcurrency(decisions); err != nil {
+		return err
+	}
 	if ttl < 100*time.Millisecond || ttl%time.Millisecond != 0 {
 		return fmt.Errorf("lease must be at least 100ms and a whole number of milliseconds")
 	}
@@ -75,9 +79,9 @@ func run(ctx context.Context, addr string, ttl time.Duration) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 2)
-	go func() { done <- engine.Run(runCtx) }()
+	go func() { done <- engine.RunWithConcurrency(runCtx, decisions) }()
 	go func() { done <- server.Serve(lis) }()
-	log.Printf("coordinator listening on %s, lease %v", lis.Addr(), ttl)
+	log.Printf("coordinator listening on %s, lease %v, decisions %d", lis.Addr(), ttl, decisions)
 	err = <-done
 	cancel()
 	server.Stop()

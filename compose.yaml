@@ -18,7 +18,7 @@ services:
   coordinator:
     build: .
     entrypoint: ["/coordinator", "-listen", ":7233"]
-    command: ["-lease", "${STEPRAIL_LEASE:-3s}"]
+    command: ["-lease", "${STEPRAIL_LEASE:-3s}", "-decisions", "${STEPRAIL_DECISIONS:-1}"]
     environment:
       DATABASE_URL: postgres://engine:engine@postgres:5432/engine?sslmode=disable
     depends_on:

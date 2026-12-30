@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"execengine/internal/history"
 	"execengine/internal/ledgercheck"
 )
 
@@ -22,6 +21,12 @@ func main() {
 	log.SetFlags(0)
 	if len(os.Args) == 2 && os.Args[1] == "child" {
 		if err := child(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "throughput" || os.Args[1] == "recovery") {
+		if err := benchmark(os.Args[1], os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -93,19 +98,12 @@ func run(ctx context.Context, n int, seed uint64, parallel, single int) error {
 	ledger := ledgercheck.New(os.Getenv("LEDGER_URL"))
 	lanes := make([]lane, parallel)
 	for i := range lanes {
-		schema := fmt.Sprintf("lane_%d", i)
-		db, err := openPool(ctx, schema, nil)
+		l, err := newLane(ctx, ledger, i)
 		if err != nil {
 			return err
 		}
-		defer db.Close()
-		if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-			return err
-		}
-		if err := history.New(db).Migrate(ctx); err != nil {
-			return err
-		}
-		lanes[i] = lane{schema, db, ledger}
+		defer l.db.Close()
+		lanes[i] = l
 	}
 	var totals stats
 	if len(fixed) > 0 {

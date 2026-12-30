@@ -4,20 +4,44 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"execengine/internal/history"
 )
 
-// Run drains durable workflow decisions. Activity execution never occupies
-// this loop. A failed replay keeps its lease until expiry so one broken
-// workflow cannot immediately monopolize the next claim.
+// Run drains durable workflow decisions one at a time.
 func (s *Server) Run(ctx context.Context) error {
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		s.runDeadlines(ctx)
-	}()
+	return s.RunWithConcurrency(ctx, 1)
+}
+
+// ValidateDecisionConcurrency bounds the number of concurrent database pollers.
+func ValidateDecisionConcurrency(n int) error {
+	if n < 1 || n > 64 {
+		return errors.New("decisions must be between 1 and 64")
+	}
+	return nil
+}
+
+// RunWithConcurrency starts n decision loops and one deadline scanner.
+// Each loop claims only when free to replay. The lease attempt fences stale
+// writers even if a different loop on this same coordinator reclaims a task.
+func (s *Server) RunWithConcurrency(ctx context.Context, n int) error {
+	if err := ValidateDecisionConcurrency(n); err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { s.runDeadlines(ctx) })
+	for range n {
+		wg.Go(func() { s.runDecisions(ctx) })
+	}
+	wg.Wait()
+	return nil
+}
+
+// A failed replay keeps its lease until expiry so one broken workflow
+// cannot immediately monopolize the next claim.
+func (s *Server) runDecisions(ctx context.Context) {
 	for ctx.Err() == nil {
 		task, err := s.store.ClaimDecision(ctx, s.id, s.ttl)
 		if err == nil && task != nil {
@@ -35,8 +59,6 @@ func (s *Server) Run(ctx context.Context) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	<-stopped
-	return nil
 }
 
 // Scan immediately after a restart and independently of replay. A slow

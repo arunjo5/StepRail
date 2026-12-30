@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"execengine/internal/worker"
 
@@ -38,6 +39,10 @@ type marker struct {
 	cut
 	Backend uint32
 	Result  json.RawMessage
+
+	// Local supervisor measurements, never read from the child.
+	killedAt  time.Time
+	remaining time.Duration
 }
 
 // A marker is evidence that the victim reached the injection point, never

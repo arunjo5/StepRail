@@ -23,9 +23,10 @@ import (
 
 type trial struct {
 	cut
-	SoldOut bool
-	Cents   int64
-	Delay   time.Duration
+	SoldOut    bool
+	Cents      int64
+	Delay      time.Duration
+	probeLease bool
 }
 
 func (t trial) length() int {
@@ -36,9 +37,27 @@ func (t trial) length() int {
 }
 
 type lane struct {
+	lease  time.Duration
 	schema string
 	db     *pgxpool.Pool // independent observer, never used by the coordinator
 	ledger *ledgercheck.Client
+}
+
+func newLane(ctx context.Context, c *ledgercheck.Client, i int) (lane, error) {
+	schema := fmt.Sprintf("lane_%d", i)
+	db, err := openPool(ctx, schema, nil)
+	if err != nil {
+		return lane{}, err
+	}
+	if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		db.Close()
+		return lane{}, err
+	}
+	if err := history.New(db).Migrate(ctx); err != nil {
+		db.Close()
+		return lane{}, err
+	}
+	return lane{schema: schema, db: db, ledger: c, lease: 100 * time.Millisecond}, nil
 }
 
 // One listener survives coordinator death. The same worker reconnects to
@@ -65,7 +84,7 @@ func (l lane) run(ctx context.Context, t trial) (o observation, err error) {
 		return o, err
 	}
 	defer listener.Close()
-	coord, work := role{Schema: l.schema}, role{Address: addr}
+	coord, work := role{Schema: l.schema, Lease: l.lease}, role{Address: addr}
 	if t.worker() {
 		work.Target = &t.cut
 	} else {
@@ -134,7 +153,7 @@ func (l lane) run(ctx context.Context, t trial) (o observation, err error) {
 	if t.worker() {
 		worker, err = spawn(ctx, role{Address: addr}, nil)
 	} else {
-		server, err = spawn(ctx, role{Schema: l.schema}, listener)
+		server, err = spawn(ctx, role{Schema: l.schema, Lease: l.lease}, listener)
 		// The old transport may still have a queued EOF from SIGKILL.
 		// Observe the replacement exclusively over a fresh connection.
 		if err == nil {
@@ -156,7 +175,9 @@ func (l lane) run(ctx context.Context, t trial) (o observation, err error) {
 			return o, fmt.Errorf("resubmit: %w", err)
 		}
 	}
-	result, err := await(ctx, client, t)
+	result, err := await(ctx, client, t.ID, t.length())
+	o.recovery = time.Since(m.killedAt)
+	o.remaining = m.remaining
 	if err != nil {
 		return o, err
 	}
@@ -189,21 +210,23 @@ func (l lane) run(ctx context.Context, t trial) (o observation, err error) {
 	return o, l.ledger.Verify(ctx, result, from, to, t.Cents, t.SoldOut)
 }
 
-func await(ctx context.Context, client rpc.EngineClient, t trial) ([]byte, error) {
+const describeInterval = 15 * time.Millisecond
+
+func await(ctx context.Context, client rpc.EngineClient, id string, events int) ([]byte, error) {
 	for {
-		reply, err := client.Describe(ctx, &rpc.WorkflowID{WorkflowId: t.ID}, grpc.WaitForReady(true))
+		reply, err := client.Describe(ctx, &rpc.WorkflowID{WorkflowId: id}, grpc.WaitForReady(true))
 		if err != nil {
-			return nil, fmt.Errorf("describe after kill: %w", err)
+			return nil, fmt.Errorf("describe %s: %w", id, err)
 		}
 		switch history.Status(reply.Status) {
 		case history.Completed:
-			if reply.Seq != int64(t.length()) {
-				return nil, fmt.Errorf("completed with %d events, want %d", reply.Seq, t.length())
+			if reply.Seq != int64(events) {
+				return nil, fmt.Errorf("completed with %d events, want %d", reply.Seq, events)
 			}
 			return reply.Result, nil
 		case history.Failed:
 			return nil, fmt.Errorf("workflow failed: %s", reply.Result)
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(describeInterval)
 	}
 }
