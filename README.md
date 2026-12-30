@@ -1,33 +1,32 @@
 # StepRail
 
-StepRail is a durable execution engine in Go. Write a workflow as a function. After a crash, the coordinator replays the function from its PostgreSQL event history, rebuilds local variables and schedules the next activity.
+StepRail is a durable execution engine in Go. Write a workflow as a function. After a crash, the coordinator replays it from its PostgreSQL event history, rebuilds local variables and schedules the next activity.
 
-## Kill a worker after the payment commits
+**[10,038 process kills](results/faults.txt) · 10,038 purchases · one posting each · zero duplicates.** In 1,974 cases, [LedgerCore](https://github.com/arunjo5/LedgerCore) had committed a posting or reversal before StepRail recorded its receipt. All 1,974 recovered the original transaction ID.
 
-From the repository root with Docker Compose on macOS arm64 or Linux, run the [payment test](scripts/test-payment.sh).
+## Reproduce the payment test
+
+From the repository root with Docker Compose on macOS arm64 or Linux, run the [crash test](scripts/test-faults.sh).
 
 ```sh
-./scripts/test-payment.sh
+./scripts/test-faults.sh
 ```
 
-The test runs [LedgerCore](https://github.com/arunjo5/LedgerCore) and StepRail against separate Postgres databases. It withholds a real commit response and kills the worker. The replacement must recover the **same transaction ID**. If simulated order fulfillment rejects the purchase, the [saga](examples/payment/saga.go) posts one linked reversal.
+The [payment saga](examples/payment/saga.go) uses a real double-entry ledger and simulated order fulfillment. The test kills the coordinator on both sides of every history write and the worker before and after each activity. It covers both paths, then runs 10,000 seeded trials. Use `-trials 0` for just the 38 fixed cases. Each run removes its isolated databases on exit.
 
-| Failure injected | What the test checks |
-| --- | --- |
-| Worker dies after a posting or reversal commits | LedgerCore returns its cached receipt |
-| LedgerCore dies after saving intent | The old intent fails with zero entries before a new key is used |
-| Worker dies during a write | Its replacement waits for the original transaction |
+| [Recorded run](results/faults.txt) | Purchases | Postings | Linked reversals |
+| --- | ---: | ---: | ---: |
+| Order accepted | 5,048 | 5,048 | 0 |
+| Sold out | 4,990 | 4,990 | 4,990 |
 
-[Recorded run](results/payment-recovery.txt) · **5 purchases, 6 SIGKILLs, 5 postings, 2 reversals, 0 pending transactions.** An independent [verifier](cmd/ledgercheck/main.go) checks both balances, transaction counts, entries and ledger reconciliation after each purchase. The script removes its isolated cluster on exit.
+The [verifier](internal/ledgercheck/ledgercheck.go) checks both accounts’ entries and balances after every purchase. All four reconciliation checks passed with zero failed or pending transactions. [Method and limits](DESIGN.md#killing-a-process-at-every-purchase-event)
 
 ## How it works
 
-Workers pull leased activities over [gRPC](proto/engine.proto). Postgres atomically records each event and the next task. Durable timers drive retry backoff. Expired workers cannot record results, but an activity can execute more than once. The ledger deduplicates repeated writes by key and request bytes. [Design and failure limits](DESIGN.md) · [Run a purchase manually](DESIGN.md#run-a-purchase-manually)
+Postgres records each event and its next task atomically. Workers pull leased activities over [gRPC](proto/engine.proto). Durable timers drive retry backoff. An expired worker cannot record a result, but its payment may already have committed. Repeating the same key and request bytes lets the ledger deduplicate the write.
 
-## More tests and measurements
+[Design](DESIGN.md) · [Run a purchase manually](DESIGN.md#run-a-purchase-manually) · [Write benchmarks](DESIGN.md#measuring-the-write-path)
 
-- [`./scripts/test-cluster.sh`](scripts/test-cluster.sh) kills a worker and the coordinator during a simulated payment.
-- [`./scripts/test-timers.sh`](scripts/test-timers.sh) restarts every process. In [one run](results/timer-recovery.txt), a 16-second timer fired 44.369 ms after its original deadline.
+- [`./scripts/test-payment.sh`](scripts/test-payment.sh) kills LedgerCore during a write and withholds real commit responses from workers.
+- [`./scripts/test-timers.sh`](scripts/test-timers.sh) restarts every process. In [one run](results/timer-recovery.txt), a 16-second timer fired 44.369 ms after its deadline.
 - `./scripts/test-history.sh -race` runs integration and replay tests with Go 1.25+ and Docker.
-
-One event insert with task scheduling took **305 µs** with autocommit and **777 µs** with explicit transactions on an Apple M5 Pro with local Postgres. Both are medians of five run averages with synchronous commits. [Data](results/history-darwin-arm64.txt) · [Method](DESIGN.md#measuring-the-write-path)

@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"execengine/internal/ledgercheck"
 )
 
 // This test-only proxy sits outside the worker and LedgerCore. It withholds
@@ -28,7 +30,7 @@ func gate(hold string) error {
 			return nil
 		}
 		var tx struct{ ID, Status string }
-		if json.NewDecoder(res.Body).Decode(&tx) != nil || !uuid.MatchString(tx.ID) ||
+		if json.NewDecoder(res.Body).Decode(&tx) != nil || !ledgercheck.ValidID(tx.ID) ||
 			tx.Status != "committed" || res.Header.Get("Idempotent-Replayed") != "" {
 			return errors.New("expected a fresh ledger commit")
 		}

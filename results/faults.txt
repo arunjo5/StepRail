@@ -1,0 +1,12 @@
+seed=42 parallel=16 lease=100ms fixed=38 random=10000 trial=0
+fixed verified=38 coordinator=28 worker=10
+  before=14 after=14 commit_race=0 (committed=0 rolled_back_or_absent=0)
+  claimed=5 returned=5 handler_race=0
+  committed without a recorded receipt before recovery: postings=4 reversals=2
+  kills by durable prefix (starting at 0): paid=[1 2 4 2 4 2 1] compensated=[1 2 4 2 4 2 4 2 1]
+random verified=10000 coordinator=5024 worker=4976
+  before=1790 after=1083 commit_race=2151 (committed=1969 rolled_back_or_absent=182)
+  claimed=1271 returned=1229 handler_race=2476
+  committed without a recorded receipt before recovery: postings=1395 reversals=573
+  kills by durable prefix (starting at 0): paid=[211 326 1723 405 1614 753 0] compensated=[158 235 1134 328 1126 299 1133 555 0]
+PASS purchases=10038 confirmed_SIGKILL=10038 postings=10038 reversals=4990 pending=0 failed=0 reconciliation_checks=4

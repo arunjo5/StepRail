@@ -36,7 +36,41 @@ The [Compose overlay](compose.ledger.yaml) builds a pinned, unmodified LedgerCor
 
 The [proof script](scripts/test-payment.sh) checks each SIGKILL exit code. A [test proxy](cmd/ledgercheck/gate.go) withholds the entire 201 response until the worker dies. The replacement must report a cached response with the identical transaction ID. To hit the earlier intent window, the harness temporarily holds a SHARE lock on the isolated ledger's entries table. It verifies the blocking relationship and the pending ID before killing a process. The lock injects a delay without changing any ledger data.
 
-The [independent verifier](cmd/ledgercheck/main.go) reads the workflow receipt via gRPC. It checks the ledger through HTTP, including the exact accounts, amounts, reversal link, global counts, both balances and all reconciliation checks. Each case also resubmits the same workflow and rejects a one-cent change. The [recorded run](results/payment-recovery.txt) covers five targeted cases. It does not exhaust every history boundary.
+The [five targeted cases](results/payment-recovery.txt) exercise LedgerCore and worker failures. Each case also resubmits the same workflow and rejects a one-cent change. They complement the broader StepRail process tests below.
+
+### Killing a process at every purchase event
+
+Run from the repository root with Docker Compose. The [script](scripts/test-faults.sh) creates a fresh project, builds the pinned ledger and removes both databases on exit.
+
+```sh
+./scripts/test-faults.sh -trials 0             # Fixed cases only
+./scripts/test-faults.sh                       # Fixed cases, then 10,000 seeded trials
+./scripts/test-faults.sh -seed 42 -trial 150   # One random case in isolation
+```
+
+The [supervisor](cmd/faultcheck/trial.go) starts the Go coordinator and worker as separate Linux processes connected over gRPC. Only one receives a [test hook](cmd/faultcheck/boundary.go). Its peer stays alive and reconnects or waits for a new worker. Each purchase gets fresh accounts. Sixteen purchases can run in parallel, each with its own StepRail schema and a 100 ms lease. Use `-parallel 1` to run serially.
+
+| History position | Paid | Compensated |
+| --- | --- | --- |
+| 1 | Start | Start |
+| 2 → 3 | Schedule post → transaction ID | Schedule post → transaction ID |
+| 4 → 5 | Schedule fulfillment → accepted | Schedule fulfillment → sold out |
+| 6 | Complete | Schedule reversal |
+| 7 → 8 | | Reversal ID → complete |
+
+The fixed matrix kills the coordinator on **both sides of all 14 event writes**. Start uses one autocommitted insert. For all other events the supervisor checks that PostgreSQL has an open transaction after the insert and before `COMMIT`. The other cut is after acknowledgment, before the caller can act on it. The tracer matches the workflow, sequence, successful insert and connection. A single coordinator connection prevents the next decision from overtaking the hook. The supervisor also kills the worker **after claim and after handler return** for all five activity calls, before any completion RPC. That gives 28 coordinator and 10 worker cases.
+
+The [random campaign](cmd/faultcheck/main.go) varies the path, amount, victim, execution point and delay. Some kills race a live commit or handler. The hook lets that operation run and holds the next step if it finishes first. The supervisor measures what survived. A race counts as an attempt to interrupt that operation, which may already have finished. Random trials always target unfinished purchases. The seed and trial number reproduce the plan. OS scheduling, transaction IDs and race winners vary.
+
+#### What must survive a kill
+
+1. The supervisor requires the selected hook and an actual `SIGKILL` wait status. A missed hook, early exit or 20-second trial timeout fails the run.
+2. A commit in flight may land after process death. The supervisor waits for the old PostgreSQL backend to exit, then checks the [durable prefix and task](cmd/faultcheck/snapshot.go) from an independent connection. Only a commit race allows two possible prefix lengths. It reads the debit account from LedgerCore **before launching the replacement**, retaining any visible posting and reversal IDs.
+3. The replacement receives no workflow state. A lost first insert requires resubmission of the original start request. Otherwise the durable task drives progress. The test never shortens a recorded lease. All original events must be unchanged, with no tasks left after completion.
+4. The [history check](cmd/faultcheck/history.go) compares the purchase to the expected commands, outcomes and receipt, then replays each prefix. Replay alone would accept a worker that incorrectly reported success on a sold-out order. The [ledger check](internal/ledgercheck/ledgercheck.go) matches the receipt to any previously observed IDs, both sides of each transaction, the reversal link, both account histories and balances. It requests up to three entries per account because even a refunded order can have only two. An extra payment and matching refund cannot hide behind a zero balance.
+5. After all processes stop, the supervisor checks exact transaction counts, zero failed or pending intents and LedgerCore reconciliation. The [recorded output](results/faults.txt) separates fixed and random cases. Each histogram starts at zero durable events.
+
+**Scope.** The matrix covers both normal purchase paths with a healthy ledger and durable storage. The random campaign injects one StepRail process death per purchase. It cannot exhaust arbitrary interleavings, repeated outages or storage loss. The targeted payment tests cover ledger crashes and blocked requests. The [timer test](scripts/test-timers.sh) covers a full restart.
 
 ### Run a purchase manually
 
